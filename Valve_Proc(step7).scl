@@ -1,4 +1,4 @@
-﻿FUNCTION_BLOCK "Valve_Proc"
+FUNCTION_BLOCK "Valve_Proc"
 TITLE='电动执行机构，可选阀位反馈'
 VERSION:'1.3'
 KNOW_HOW_PROTECT

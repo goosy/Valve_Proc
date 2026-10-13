@@ -1,4 +1,4 @@
-﻿FUNCTION_BLOCK "Valve_Proc"
+FUNCTION_BLOCK "Valve_Proc"
 TITLE='DP总线电动执行机构'
 VERSION:'1.0'
 KNOW_HOW_PROTECT

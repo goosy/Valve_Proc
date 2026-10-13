@@ -1,4 +1,4 @@
-﻿FUNCTION_BLOCK "Valve_Proc"
+FUNCTION_BLOCK "Valve_Proc"
 TITLE = 电动执行机构，可选阀位反馈
 { S7_Optimized_Access := 'FALSE' }
 KNOW_HOW_PROTECT
