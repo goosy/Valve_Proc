@@ -1,0 +1,192 @@
+stateDiagram-v2
+
+%% State machine of Valve_Proc (draft). One file covers every valve, with or
+%% without limit switches or position feedback: the signals below hide the
+%% difference. The SCL files follow this file.
+%%
+%% Syntax: FROM --> TO : event, event [condition] / action
+%%   ! not, & and, | or, c ? a : b selects a if c, else b. One of several events
+%%   is enough, the condition applies to all of them: (event | event) & condition.
+%%   Other conditions go on a line of their own.
+%%
+%% Rules
+%%   1. Every PLC cycle takes at most one transition. Within a state the first
+%%      matching line wins, so the order of the lines is the priority.
+%%   2. Commands are reset as soon as they are read. If several commands are
+%%      present in the same cycle, only the first of stop_CMD, open_CMD,
+%%      close_CMD, position_CMD is kept.
+%%   3. "entry" runs once when the state is entered, "do" runs in every cycle while
+%%      the state is active. The action of a transition runs before both. A
+%%      transition from a state to itself runs "entry" again.
+%%   4. SETTLE is a choice: the transition into it ends, in the same cycle, in the
+%%      state given by the position feedback. It counts as one transition.
+%%   5. A PLC restart is not a transition: the state machine continues with the
+%%      retained state and variables. [*] only applies to a new instance DB.
+%%   6. While blocked, action_success and action_error are FALSE.
+%%   7. A reversal (OPENING <-> CLOSING, or a new POSITIONING in the other
+%%      direction) switches the coils directly, without STOPPING.
+%%   8. Whether the position is known may change while running (VP_ok), so there
+%%      is no separate machine for a valve without feedback.
+%%
+%% State values, kept in the static variable state
+%%   UNKNOWN 0, STOPED 1, CLOSED 2, OPENED 4, STOPPING 8, CLOSING 16, OPENING 32,
+%%   POSITIONING 64
+%%
+%% Inputs (read-only here)
+%%   CP_wired, OP_wired  the limit switch is wired, default TRUE
+%%
+%% Signals
+%%   VP_ok         the position feedback is valid, output VP_error := !VP_ok
+%%   at_open       OP_wired ? OP : (VP_ok & VP >= 100.0 - FT_zone)
+%%   at_close      CP_wired ? CP : (VP_ok & VP <= 0.0 + FT_zone)
+%%   fully_open    at_open & !at_close
+%%   fully_closed  at_close & !at_open
+%%   middle        open_known & close_known & !at_open & !at_close
+%%   lost          !fully_open & !fully_closed & !middle (position unknown)
+%%   open_known    OP_wired | VP_ok
+%%   close_known   CP_wired | VP_ok
+%%   fault         error | (CP & OP), output valve_error
+%%   blocked       !remote | fault
+%%   in_zone       VP_ok & VP >= VP_SP - FT_zone & VP <= VP_SP + FT_zone
+%%   passed        dir_open ? VP > VP_SP + FT_zone : VP < VP_SP - FT_zone
+%%                 (the target is behind the move, e.g. VP_SP was changed)
+%%   stalled       VP_ok & (dir_open ? VP < last_VP + FT_zone : VP > last_VP - FT_zone)
+%%   moved         VP >= last_VP + FT_zone | VP <= last_VP - FT_zone
+%%   signal_over   signal_time has elapsed since the last restart_timer
+%%   overtime      action_time has elapsed since the last restart_timer
+%%
+%% Inner variables
+%%   dir_open      direction of the current move, set on entry
+%%   last_VP       VP at the last restart_timer
+%%   stop_by_cmd   the current STOPPING was entered by stop_CMD
+%%
+%% Actions
+%%   restart_timer  restart signal_time and action_time, last_VP := VP
+%%   clear_result   action_success := FALSE, action_error := FALSE
+%%   success        action_success := TRUE, action_error := FALSE
+%%   fail           action_success := FALSE, action_error := TRUE
+%%   judge_stop     only if VP_ok: moved -> fail, otherwise stop_by_cmd -> success
+%%
+%% Outputs not named in a "do" keep their value. action is TRUE in OPENING,
+%% CLOSING, POSITIONING and STOPPING.
+%%
+%% control_action is the single-wire output (TRUE open, FALSE close). It is set
+%% only in OPENING, OPENED (TRUE) and CLOSING, CLOSED (FALSE); every other state
+%% leaves it unchanged. A single-wire valve cannot be stopped, so STOPPING and
+%% stop_action mean nothing for it.
+
+state VALVE_STATE {
+  [*] --> UNKNOWN : / control_action := FALSE
+
+  state SETTLE <<choice>>
+  SETTLE --> OPENED : [fully_open]
+  SETTLE --> CLOSED : [fully_closed]
+  SETTLE --> STOPED : [middle]
+  SETTLE --> UNKNOWN : [lost]
+
+  %% ---- resting states ----
+
+  state UNKNOWN {
+    do / open_action := FALSE, close_action := FALSE, stop_action := FALSE
+    %% control_action keeps its value
+  }
+  UNKNOWN --> STOPPING : stop_CMD [!blocked] / stop_by_cmd := TRUE, clear_result
+  UNKNOWN --> OPENING : open_CMD [!blocked & !fully_open] / clear_result
+  UNKNOWN --> CLOSING : close_CMD [!blocked & !fully_closed] / clear_result
+  UNKNOWN --> POSITIONING : position_CMD [!blocked & VP_ok & !in_zone] / clear_result
+  UNKNOWN --> SETTLE : !lost
+
+  state STOPED {
+    do / open_action := FALSE, close_action := FALSE, stop_action := FALSE
+    %% control_action keeps its value
+  }
+  STOPED --> STOPPING : stop_CMD [!blocked] / stop_by_cmd := TRUE, clear_result
+  STOPED --> OPENING : open_CMD [!blocked & !fully_open] / clear_result
+  STOPED --> CLOSING : close_CMD [!blocked & !fully_closed] / clear_result
+  STOPED --> POSITIONING : position_CMD [!blocked & VP_ok & !in_zone] / clear_result
+  STOPED --> SETTLE : !middle
+
+  state CLOSED {
+    do / open_action := FALSE, close_action := FALSE, stop_action := FALSE, control_action := FALSE
+  }
+  CLOSED --> STOPPING : stop_CMD [!blocked] / stop_by_cmd := TRUE, clear_result
+  CLOSED --> OPENING : open_CMD [!blocked & !fully_open] / clear_result
+  CLOSED --> CLOSING : close_CMD [!blocked & !fully_closed] / clear_result
+  CLOSED --> POSITIONING : position_CMD [!blocked & VP_ok & !in_zone] / clear_result
+  CLOSED --> SETTLE : !fully_closed
+
+  state OPENED {
+    do / open_action := FALSE, close_action := FALSE, stop_action := FALSE, control_action := TRUE
+  }
+  OPENED --> STOPPING : stop_CMD [!blocked] / stop_by_cmd := TRUE, clear_result
+  OPENED --> OPENING : open_CMD [!blocked & !fully_open] / clear_result
+  OPENED --> CLOSING : close_CMD [!blocked & !fully_closed] / clear_result
+  OPENED --> POSITIONING : position_CMD [!blocked & VP_ok & !in_zone] / clear_result
+  OPENED --> SETTLE : !fully_open
+
+  %% ---- moving states ----
+
+  state STOPPING {
+    entry / restart_timer
+    do / open_action := FALSE, close_action := FALSE, stop_action := TRUE
+    %% control_action keeps its value. The stop signal always lasts signal_time:
+    %% a valve has no feedback edge that shows it has stopped.
+  }
+  STOPPING --> STOPPING : stop_CMD [!blocked] / stop_by_cmd := TRUE, clear_result
+  STOPPING --> OPENING : open_CMD [!blocked & !fully_open] / clear_result
+  STOPPING --> CLOSING : close_CMD [!blocked & !fully_closed] / clear_result
+  STOPPING --> POSITIONING : position_CMD [!blocked & VP_ok & !in_zone] / clear_result
+  STOPPING --> SETTLE : !remote
+  STOPPING --> SETTLE : signal_over / judge_stop
+  %% a fault does not cancel the stop
+
+  state CLOSING {
+    entry / restart_timer, dir_open := FALSE
+    do / open_action := FALSE, close_action := TRUE, stop_action := FALSE, control_action := FALSE
+  }
+  CLOSING --> STOPPING : stop_CMD [!blocked] / stop_by_cmd := TRUE, clear_result
+  CLOSING --> OPENING : open_CMD [!blocked & !fully_open] / clear_result
+  CLOSING --> CLOSING : close_CMD [!blocked & !fully_closed] / clear_result
+  CLOSING --> POSITIONING : position_CMD [!blocked & VP_ok & !in_zone] / clear_result
+  CLOSING --> SETTLE : !remote
+  CLOSING --> STOPPING : fault / stop_by_cmd := FALSE
+  CLOSING --> CLOSED : fully_closed / success
+  CLOSING --> STOPPING : signal_over [stalled] / stop_by_cmd := FALSE, fail
+  CLOSING --> STOPPING : overtime [close_known] / stop_by_cmd := FALSE, fail
+  CLOSING --> UNKNOWN : overtime [!close_known]
+
+  state OPENING {
+    entry / restart_timer, dir_open := TRUE
+    do / open_action := TRUE, close_action := FALSE, stop_action := FALSE, control_action := TRUE
+  }
+  OPENING --> STOPPING : stop_CMD [!blocked] / stop_by_cmd := TRUE, clear_result
+  OPENING --> OPENING : open_CMD [!blocked & !fully_open] / clear_result
+  OPENING --> CLOSING : close_CMD [!blocked & !fully_closed] / clear_result
+  OPENING --> POSITIONING : position_CMD [!blocked & VP_ok & !in_zone] / clear_result
+  OPENING --> SETTLE : !remote
+  OPENING --> STOPPING : fault / stop_by_cmd := FALSE
+  OPENING --> OPENED : fully_open / success
+  OPENING --> STOPPING : signal_over [stalled] / stop_by_cmd := FALSE, fail
+  OPENING --> STOPPING : overtime [open_known] / stop_by_cmd := FALSE, fail
+  OPENING --> UNKNOWN : overtime [!open_known]
+
+  state POSITIONING {
+    entry / restart_timer, dir_open := VP < VP_SP
+    do / open_action := dir_open, close_action := !dir_open, stop_action := FALSE
+    %% control_action keeps its value. The direction does not change inside
+    %% the state: the move ends in STOPPING once the target is reached or passed.
+  }
+  POSITIONING --> STOPPING : stop_CMD [!blocked] / stop_by_cmd := TRUE, clear_result
+  POSITIONING --> OPENING : open_CMD [!blocked & !fully_open] / clear_result
+  POSITIONING --> CLOSING : close_CMD [!blocked & !fully_closed] / clear_result
+  POSITIONING --> POSITIONING : position_CMD [!blocked & VP_ok & !in_zone] / clear_result
+  POSITIONING --> SETTLE : !remote
+  POSITIONING --> STOPPING : fault / stop_by_cmd := FALSE
+  POSITIONING --> STOPPING : !VP_ok / stop_by_cmd := FALSE, fail
+  POSITIONING --> OPENED : fully_open [dir_open] / success
+  POSITIONING --> CLOSED : fully_closed [!dir_open] / success
+  POSITIONING --> STOPPING : in_zone / stop_by_cmd := FALSE, success
+  POSITIONING --> STOPPING : passed / stop_by_cmd := FALSE, fail
+  POSITIONING --> STOPPING : signal_over [stalled] / stop_by_cmd := FALSE, fail
+  POSITIONING --> STOPPING : overtime / stop_by_cmd := FALSE, fail
+}

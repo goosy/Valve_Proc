@@ -1,5 +1,5 @@
 FUNCTION_BLOCK "Valve_Proc"
-TITLE = 电动执行机构，可选阀位反馈
+TITLE = Electric valve actuator, optional position feedback
 { S7_Optimized_Access := 'FALSE' }
 KNOW_HOW_PROTECT
 AUTHOR : Goosy
@@ -8,59 +8,82 @@ NAME : ValvePrc
 VERSION : 1.3
 
 VAR_INPUT
-    CP : Bool;                     // 全关位
-    OP : Bool;                     // 全开位
-    remote : Bool := TRUE;         // 远程
-    error : Bool;                  // 错误
-    AI : Word := #S7_AI_MIN_WORD;  // 阀位采集值
+    CP : Bool;                     // close limit switch
+    OP : Bool;                     // open limit switch
+    remote : Bool := TRUE;         // remote mode
+    error : Bool;                  // valve error
+    CP_wired : Bool := TRUE;       // close limit switch is wired
+    OP_wired : Bool := TRUE;       // open limit switch is wired
+    AI : Word := #S7_AI_MIN_WORD;  // raw value of the valve position
     VP_raw AT AI : Int;
-    zero_raw : Int := S7_ZERO;     // 零点原始值（4mA对应数值）0
-    span_raw : Int := S7_SPAN;     // 极值原始值（20mA对应数值）27648
-    overflow_SP : Int := 28000;    // 上溢出值
-    underflow_SP : Int := -500;    // 下溢出值
-    VP_SP : Real := 50.0;          // 设定值
-    FT_zone : Real := 0.5;         // 定位容错区
-    action_time : DInt := 100000;  // 动作时间，完成阀动作的最长时间，无阀位时在该时间后判断是否离线 (单位毫秒)
+    zero_raw : Int := S7_ZERO;     // raw value of zero (4 mA), 0
+    span_raw : Int := S7_SPAN;     // raw value of span (20 mA), 27648
+    overflow_SP : Int := 28000;    // raw overflow limit
+    underflow_SP : Int := -500;    // raw underflow limit
+    VP_SP : Real := 50.0;          // position setpoint (%)
+    FT_zone : Real := 0.5;         // positioning tolerance (%)
+    action_time : DInt := 100000;  // action time, longest time to complete a valve move (ms)
     action_DR AT action_time : Time;
-    signal_time : DInt := 500;     // 信号时间，停止等信号要保持持续的最短时间，有阀位时在该时间后判断阀是否离线 (单位毫秒 阀位有效时)
+    signal_time : DInt := 500;     // signal time, length of the stop signal; with a valid position, the valve response is judged after it (ms)
     signal_DR AT signal_time : Time;
 END_VAR
 
 VAR_OUTPUT
-    close_action : Bool;   // 正在执行关阀
-    open_action : Bool;    // 正在执行开阀
-    stop_action : Bool;    // 停止执行开关阀
-    control_action : Bool; // 2位单线控制 1：开阀 0：关阀
-    valve_error : Bool;    // 阀体故障或信号故障，无法操作
-    VP_error : Bool ;      // 阀位值无效，断路、短路、溢出
-    action_success : Bool; // 阀动作成功，当 action_success action_error 都不为 TRUE 时，表示不能判断
-    action_error : Bool;   // 执行错误，即开、关、停在指定时间后无反馈
-    action : Bool ;        // 阀动作中
-    VP : Real;             // 阀位
+    close_action : Bool;   // close coil
+    open_action : Bool;    // open coil
+    stop_action : Bool;    // stop coil
+    control_action : Bool; // single-wire control, 1: open 0: close
+    valve_error : Bool;    // valve or signal fault, cannot operate
+    VP_error : Bool ;      // position invalid: open circuit, short circuit or overflow
+    action_success : Bool; // the valve action succeeded; neither action_success nor action_error TRUE means it cannot be judged
+    action_error : Bool;   // the valve action failed: open, close, position or stop
+    action : Bool ;        // the valve is moving
+    VP : Real;             // valve position (%)
 END_VAR
 
 VAR_IN_OUT
-    close_CMD : Bool;      // 关阀命令
-    open_CMD : Bool;       // 开阀命令
-    position_CMD : Bool;   // 定位命令
-    stop_CMD : Bool;       // 保位命令，即停止，保持当前阀位
+    close_CMD : Bool;      // close command
+    open_CMD : Bool;       // open command
+    position_CMD : Bool;   // position command
+    stop_CMD : Bool;       // stop command, hold the current position
 END_VAR
 
 VAR
-    executable { ExternalVisible := 'False'} : BOOL;      // 可执行
-    action_trigger { ExternalVisible := 'False'} : Bool;  // 阀动作触发
-    signal { ExternalVisible := 'False'} : Bool;          // 阀信号中
-    mode : Word;                                          // 当前模式
-    last_mode : Word;                                     // 上一循环时的模式
-    last_VP : Real;                                       // 上一次阀位
-    signal_TOF { ExternalVisible := 'False'} : TOF_TIME;
-    action_TOF { ExternalVisible := 'False'} : TOF_TIME;
+    fully_open : Bool;      // at the open end
+    fully_closed : Bool;    // at the close end
+    middle : Bool;          // between the two ends
+    VP_ok : Bool;           // position is valid
+    dir_open : Bool;        // direction of the current move, 1: open 0: close
+    stop_by_cmd : Bool;     // the current stop was started by stop_CMD
+    state : Int;            // state, see VAR CONSTANT
+    last_VP : Real;         // position when the move started
+    position : Real;        // valve position, output as VP
+    signal_TON { ExternalVisible := 'False'} : TON_TIME;
+    action_TON { ExternalVisible := 'False'} : TON_TIME;
 END_VAR
 
 VAR_TEMP
-    ERR : Bool;             // 测量错误
-    value : Real;
+    moving : Bool;           // state is a moving state
+    at_open : Bool;          // open limit, or VP at 100 without the limit switch
+    at_close : Bool;         // close limit, or VP at 0 without the limit switch
+    open_known : Bool;       // reaching the open limit can be detected
+    close_known : Bool;      // reaching the close limit can be detected
+    fault : Bool;            // valve error
+    blocked : Bool;          // local mode or valve error
+    in_zone : Bool;          // VP within FT_zone of VP_SP
+    passed : Bool;           // the target is behind the move
+    stalled : Bool;          // VP has not moved FT_zone in the move direction
+    moved : Bool;            // VP has moved FT_zone since last_VP
+    signal_over : Bool;      // signal_time has elapsed
+    overtime : Bool;         // action_time has elapsed
+    stop_request : Bool;     // valid stop command of this cycle
+    open_request : Bool;     // valid open command of this cycle
+    close_request : Bool;    // valid close command of this cycle
+    position_request : Bool; // valid position command of this cycle
+    entered : Bool;          // a transition into a moving state was taken
+    settle : Bool;           // the transition goes to SETTLE
 END_VAR
+
 
 VAR CONSTANT
     S7_ZERO : Int := 0;
@@ -69,271 +92,258 @@ VAR CONSTANT
     S7_AI_MIN_WORD : Word := WORD#16#8000;
     S7_AI_MAX : Int := 32767;
     S7_AI_MAX_WORD : Word := WORD#16#7FFF;
-    STOP_STATUS : Word := WORD#16#0000;
-    CLOSE_STATUS : Word := WORD#16#0001;
-    OPEN_STATUS : Word := WORD#16#0002;
-    STOPPING_STATUS : Word := WORD#16#0004;
-    CLOSING_STATUS : Word := WORD#16#0008;
-    OPENNING_STATUS : Word := WORD#16#0010;
-    POSITION_STATUS : Word := WORD#16#0020;
+    UNKNOWN : Int := 0;
+    STOPED : Int := 1;
+    CLOSED : Int := 2;
+    OPENED : Int := 4;
+    STOPPING : Int := 8;
+    CLOSING : Int := 16;
+    OPENING : Int := 32;
+    POSITIONING : Int := 64;
     ZERO : Real := 0.0;
     SPAN : Real := 100.0;
     INVALID_VALUE : Real := -100.0;
 END_VAR
 
-
 BEGIN
-//**********************
-// 阀位反馈
-//**********************
+// State machine, implements valve_state.schematex
 
-// 判断输入值的有效性
-IF #VP_raw = #S7_AI_MIN OR #VP_raw = #S7_AI_MAX THEN
-    // 非测量输入
-    #ERR := TRUE;
-ELSIF #VP_raw > #overflow_SP OR #VP_raw < #underflow_SP THEN
-    // 溢出
-    #ERR := TRUE;
+// **** position feedback ****
+#VP_ok := NOT (#VP_raw = #S7_AI_MIN OR #VP_raw = #S7_AI_MAX // no measurement
+    OR #VP_raw > #overflow_SP OR #VP_raw < #underflow_SP); // overflow
+IF #VP_ok THEN
+    #position := (#VP_raw - #zero_raw)
+        * (#SPAN - #ZERO)
+        / (#span_raw - #zero_raw)
+        + #ZERO;
 ELSE
-    // 正常输入
-    #ERR := FALSE;
+    #position := #INVALID_VALUE;
 END_IF;
 
-// 设定阀位值及其有效性
-#VP_error := #ERR;
-IF #ERR THEN
-    #VP := #INVALID_VALUE; // 无效时不计算
+// **** conditions ****
+IF #OP_wired THEN
+    #at_open := #OP;
 ELSE
-    #value := (#VP_raw - #zero_raw)
-            * (#SPAN - #ZERO)
-            / (#span_raw - #zero_raw)
-            + #ZERO;
-    #VP := #value;
+    #at_open := #VP_ok AND #position >= #SPAN - #FT_zone;
 END_IF;
+IF #CP_wired THEN
+    #at_close := #CP;
+ELSE
+    #at_close := #VP_ok AND #position <= #ZERO + #FT_zone;
+END_IF;
+#open_known := #OP_wired OR #VP_ok;
+#close_known := #CP_wired OR #VP_ok;
+#fully_open := #at_open AND NOT #at_close;
+#fully_closed := #at_close AND NOT #at_open;
+#middle := #open_known AND #close_known AND NOT #at_open AND NOT #at_close;
+#fault := #error OR (#CP AND #OP);
+#blocked := NOT #remote OR #fault;
+#in_zone := #VP_ok AND #position >= #VP_SP - #FT_zone AND #position <= #VP_SP + #FT_zone;
+IF #dir_open THEN
+    #passed := #position > #VP_SP + #FT_zone;
+    #stalled := #VP_ok AND #position < #last_VP + #FT_zone;
+ELSE
+    #passed := #position < #VP_SP - #FT_zone;
+    #stalled := #VP_ok AND #position > #last_VP - #FT_zone;
+END_IF;
+#moved := #position >= #last_VP + #FT_zone OR #position <= #last_VP - #FT_zone;
 
-//**********************
-// 阀动作处理
-//**********************
+// Commands are reset as soon as they are read. Of several commands in the same
+// cycle only the first of stop_CMD, open_CMD, close_CMD, position_CMD is kept.
+#stop_request := #stop_CMD;
+#open_request := #open_CMD AND NOT #stop_request;
+#close_request := #close_CMD AND NOT #stop_request AND NOT #open_request;
+#position_request := #position_CMD AND NOT #stop_request AND NOT #open_request AND NOT #close_request;
+#stop_request := #stop_request AND NOT #blocked;
+#open_request := #open_request AND NOT #blocked AND NOT #fully_open;
+#close_request := #close_request AND NOT #blocked AND NOT #fully_closed;
+#position_request := #position_request AND NOT #blocked AND #VP_ok AND NOT #in_zone;
+#stop_CMD := FALSE;
+#open_CMD := FALSE;
+#close_CMD := FALSE;
+#position_CMD := FALSE;
 
-// 准备动作变量
-#valve_error := #error OR (#CP AND #OP); //阀故障
-#executable := #remote AND NOT #valve_error; // 可执行
-#action := #mode = #STOPPING_STATUS OR #mode = #OPENNING_STATUS OR #mode = #CLOSING_STATUS OR #mode = #POSITION_STATUS;
-IF NOT #executable THEN
-    // 切换至停止状态
-    // 开到位和关到位情况会在后继代码中做修正，无须在此切换
-    IF #action THEN
-        #mode := #STOP_STATUS;
-    END_IF;
-    // 输出线圈会在后继代码中复位
-    #signal := FALSE;
-    #action := FALSE;
+// timeout of the moving states
+#moving := #state = #STOPPING OR #state = #CLOSING OR #state = #OPENING OR #state = #POSITIONING;
+#signal_TON(IN := #moving, PT := #signal_DR);
+#action_TON(IN := #moving, PT := #action_DR);
+#signal_over := #signal_TON.Q;
+#overtime := #action_TON.Q;
+
+// **** transitions ****
+// The commands come first in every state.
+#entered := FALSE;
+#settle := FALSE;
+IF #stop_request THEN
+    #state := #STOPPING;
+    #entered := TRUE;
+    #stop_by_cmd := TRUE;
     #action_success := FALSE;
     #action_error := FALSE;
-    #close_CMD := FALSE;
-    #open_CMD := FALSE;
-    #position_CMD := FALSE;
-    #stop_CMD := FALSE;
-    // 重置动作计时
-    RESET_TIMER(TIMER := #signal_TOF);
-    RESET_TIMER(TIMER := #action_TOF);
-END_IF;
-// action 上升沿
-#action_trigger := #last_mode <> #mode AND #action; // action 已隐含 executable
-#last_mode := #mode;
-IF #action_trigger THEN // 重置离线错误，记录动作前的阀位
+ELSIF #open_request THEN
+    #state := #OPENING;
+    #entered := TRUE;
     #action_success := FALSE;
     #action_error := FALSE;
-    IF NOT #VP_error THEN
-        #last_VP := #value;
-    END_IF;
+ELSIF #close_request THEN
+    #state := #CLOSING;
+    #entered := TRUE;
+    #action_success := FALSE;
+    #action_error := FALSE;
+ELSIF #position_request THEN
+    #state := #POSITIONING;
+    #entered := TRUE;
+    #action_success := FALSE;
+    #action_error := FALSE;
+ELSE
+    CASE #state OF
+        #UNKNOWN:
+            #settle := #fully_open OR #fully_closed OR #middle;
+        #STOPED:
+            #settle := NOT #middle;
+        #CLOSED:
+            #settle := NOT #fully_closed;
+        #OPENED:
+            #settle := NOT #fully_open;
+        #STOPPING:
+            // a fault does not cancel the stop
+            IF NOT #remote THEN
+                #settle := TRUE;
+            ELSIF #signal_over THEN
+                #settle := TRUE;
+                IF #VP_ok THEN // judge_stop
+                    IF #moved THEN
+                        #action_success := FALSE;
+                        #action_error := TRUE;
+                    ELSIF #stop_by_cmd THEN
+                        #action_success := TRUE;
+                        #action_error := FALSE;
+                    END_IF;
+                END_IF;
+            END_IF;
+        #CLOSING:
+            IF NOT #remote THEN
+                #settle := TRUE;
+            ELSIF #fault THEN
+                #state := #STOPPING;
+                #entered := TRUE;
+                #stop_by_cmd := FALSE;
+            ELSIF #fully_closed THEN
+                #state := #CLOSED;
+                #action_success := TRUE;
+                #action_error := FALSE;
+            ELSIF (#signal_over AND #stalled) OR (#overtime AND #close_known) THEN
+                #state := #STOPPING;
+                #entered := TRUE;
+                #stop_by_cmd := FALSE;
+                #action_success := FALSE;
+                #action_error := TRUE;
+            ELSIF #overtime THEN
+                #state := #UNKNOWN;
+            END_IF;
+        #OPENING:
+            IF NOT #remote THEN
+                #settle := TRUE;
+            ELSIF #fault THEN
+                #state := #STOPPING;
+                #entered := TRUE;
+                #stop_by_cmd := FALSE;
+            ELSIF #fully_open THEN
+                #state := #OPENED;
+                #action_success := TRUE;
+                #action_error := FALSE;
+            ELSIF (#signal_over AND #stalled) OR (#overtime AND #open_known) THEN
+                #state := #STOPPING;
+                #entered := TRUE;
+                #stop_by_cmd := FALSE;
+                #action_success := FALSE;
+                #action_error := TRUE;
+            ELSIF #overtime THEN
+                #state := #UNKNOWN;
+            END_IF;
+        #POSITIONING:
+            IF NOT #remote THEN
+                #settle := TRUE;
+            ELSIF #fault THEN
+                #state := #STOPPING;
+                #entered := TRUE;
+                #stop_by_cmd := FALSE;
+            ELSIF NOT #VP_ok THEN
+                #state := #STOPPING;
+                #entered := TRUE;
+                #stop_by_cmd := FALSE;
+                #action_success := FALSE;
+                #action_error := TRUE;
+            ELSIF #fully_open AND #dir_open THEN
+                #state := #OPENED;
+                #action_success := TRUE;
+                #action_error := FALSE;
+            ELSIF #fully_closed AND NOT #dir_open THEN
+                #state := #CLOSED;
+                #action_success := TRUE;
+                #action_error := FALSE;
+            ELSIF #in_zone THEN
+                #state := #STOPPING;
+                #entered := TRUE;
+                #stop_by_cmd := FALSE;
+                #action_success := TRUE;
+                #action_error := FALSE;
+            ELSIF #passed OR (#signal_over AND #stalled) OR #overtime THEN
+                #state := #STOPPING;
+                #entered := TRUE;
+                #stop_by_cmd := FALSE;
+                #action_success := FALSE;
+                #action_error := TRUE;
+            END_IF;
+    END_CASE;
 END_IF;
 
-// 动作计时
-#signal_TOF(
-    IN := #action_trigger,
-    PT := #signal_DR);
-#action_TOF(
-    IN := #action_trigger,
-    PT := #action_DR);
-
-// 停止命令优先
-IF #stop_CMD THEN
-    IF #mode = #STOPPING_STATUS THEN
-        #mode := #STOP_STATUS; // 确保停止状态可以继续响应 stop_CMD
+// SETTLE: the state given by the position feedback
+IF #settle THEN
+    IF #fully_open THEN
+        #state := #OPENED;
+    ELSIF #fully_closed THEN
+        #state := #CLOSED;
+    ELSIF #middle THEN
+        #state := #STOPED;
     ELSE
-        #mode := #STOPPING_STATUS;
-        #stop_CMD := FALSE;
-    END_IF;
-    #close_CMD := FALSE;
-    #open_CMD := FALSE;
-    #position_CMD := FALSE;
-END_IF;
-
-// 停阀动作
-IF #mode = #STOPPING_STATUS THEN
-    #open_action := FALSE;
-    #close_action := FALSE;
-    #stop_action := TRUE;
-END_IF;
-// 复位动作
-IF #mode = #STOP_STATUS THEN
-    #open_action := FALSE;
-    #close_action := FALSE;
-    #stop_action := FALSE;
-END_IF;
-
-// 全开状态的判定和动作
-IF #OP AND #mode <> #CLOSING_STATUS AND #mode <> #POSITION_STATUS THEN
-    IF #mode = #OPENNING_STATUS THEN
-        #action_success := TRUE;
-    END_IF;
-    #mode := #OPEN_STATUS;
-END_IF;
-// 复位动作
-IF #mode = #OPEN_STATUS THEN
-    #open_CMD := FALSE;
-    #close_action := FALSE;
-    #open_action := FALSE;
-    #control_action := TRUE;
-    #stop_action := FALSE;
-END_IF;
-
-// 全关状态的判定
-IF #CP AND #mode <> #OPENNING_STATUS AND #mode <> #POSITION_STATUS THEN
-    IF #mode = #CLOSING_STATUS THEN
-        #action_success := TRUE;
-    END_IF;
-    #mode := #CLOSE_STATUS;
-END_IF;
-// 复位动作
-IF #mode = #CLOSE_STATUS THEN
-    #close_CMD := FALSE;
-    #open_action := FALSE;
-    #close_action := FALSE;
-    #control_action := FALSE;
-    #stop_action := FALSE;
-END_IF;
-
-// 开阀
-IF #open_CMD THEN
-    IF #mode = #OPENNING_STATUS THEN
-        #mode := #STOP_STATUS; // 确保 OPENNING_STATUS 可以继续响应 open_CMD
-    ELSE
-        #mode := #OPENNING_STATUS;
-        #open_CMD := FALSE;
-    END_IF;
-    #close_CMD := FALSE;
-    #position_CMD := FALSE;
-END_IF;
-// 动作
-IF #mode = #OPENNING_STATUS THEN
-    #close_action := FALSE;
-    #open_action := TRUE;
-    #control_action := TRUE;
-    #stop_action := FALSE;
-END_IF;
-
-// 关阀
-IF #close_CMD THEN
-    IF #mode = #CLOSING_STATUS THEN
-        #mode := #STOP_STATUS; // 确保 CLOSING_STATUS 可以继续响应 close_CMD
-    ELSE
-        #mode := #CLOSING_STATUS;
-        #close_CMD := FALSE;
-    END_IF;
-    #open_CMD := FALSE;
-    #position_CMD := FALSE;
-END_IF;
-// 动作
-IF #mode = #CLOSING_STATUS THEN
-    #close_action := TRUE;
-    #open_action := FALSE;
-    #control_action := FALSE;
-    #stop_action := FALSE;
-END_IF;
-
-// 指定阀位控制
-IF #VP_error THEN // 阀位无效时关闭指定阀位命令
-    #position_CMD := FALSE;
-    IF #mode = #POSITION_STATUS THEN
-        #action_error := TRUE;
-        #mode := #STOPPING_STATUS;
-    END_IF;
-END_IF;
-IF #position_CMD THEN
-    IF #mode = #POSITION_STATUS THEN
-        #mode := #STOP_STATUS; // 确保 POSITION_STATUS 可以继续响应 position_CMD
-    ELSE
-        #mode := #POSITION_STATUS;
-        #position_CMD := FALSE;
-    END_IF;
-END_IF;
-// 动作
-IF #mode = #POSITION_STATUS THEN
-    IF #value > #VP_SP + #FT_zone THEN //当设定值容错区低于阀位，关阀动作
-        #close_action := TRUE;
-        #open_action := FALSE;
-        #stop_action := FALSE;
-    ELSIF #value < #VP_SP - #FT_zone THEN //当设定值容错区高于阀位，开阀动作
-        #close_action := FALSE;
-        #open_action := TRUE;
-        #stop_action := FALSE;
-    ELSE //当设定值在阀位容错区内，停止动阀，复位定位命令
-        #close_action := FALSE;
-        #open_action := FALSE;
-        #position_CMD := FALSE;
-        #action_success := TRUE;
-        #mode := #STOPPING_STATUS;
+        #state := #UNKNOWN;
     END_IF;
 END_IF;
 
-// 根据有无阀位，取不同的动作无响应时间
-
-// 信号结束时判断执行结果
-// signal 已隐含 executable
-IF (NOT #signal_TOF.Q) AND #signal THEN
-    IF #mode = #STOPPING_STATUS AND NOT #VP_error THEN // 有阀位，判断停止动作结果
-        #action_success := (#value < #last_VP + #FT_zone) AND (#value > #last_VP - #FT_zone);
-        #action_error := NOT #action_success;
-    ELSIF #mode = #STOPPING_STATUS THEN // 无阀位，停止动作无法判断，直接切换状态
-        #mode := #STOP_STATUS;
-        RESET_TIMER(TIMER := #action_TOF);
-    ELSIF #action AND NOT #VP_error THEN // 其它3个动作在信号结束时只能有阀位时判断失败情况
-        IF #mode = #CLOSING_STATUS THEN // 关动作判断是否失败
-            #action_error := #value > (#last_VP - #FT_zone);
-        ELSIF #mode = #OPENNING_STATUS THEN // 开动作判断是否失败
-            #action_error := #value < #last_VP + #FT_zone;
-        ELSIF #mode = #POSITION_STATUS THEN // 定位动作判断是否失败
-            // 这里无需考虑目标阀位对动作的影响，因为进入目标阀位后必定不在 POSITION_STATUS 状态下。
-            #action_error := (#value < #last_VP + #FT_zone) AND (#value > #last_VP - #FT_zone);
-        END_IF;
+// **** entry actions ****
+IF #entered THEN // restart_timer
+    #signal_TON(IN := FALSE, PT := #signal_DR);
+    #action_TON(IN := FALSE, PT := #action_DR);
+    #last_VP := #position;
+    IF #state = #OPENING THEN
+        #dir_open := TRUE;
+    ELSIF #state = #CLOSING THEN
+        #dir_open := FALSE;
+    ELSIF #state = #POSITIONING THEN
+        #dir_open := #position < #VP_SP;
     END_IF;
 END_IF;
-#signal := #signal_TOF.Q;
 
-// 提前结束无须超时检查
-IF #action_success THEN
+IF #blocked THEN
+    #action_success := FALSE;
     #action_error := FALSE;
 END_IF;
-IF (#action_error OR #action_success) AND #action THEN
-    #mode := #STOP_STATUS;
-    #action := FALSE; // 用于屏蔽下方超时检查
-    RESET_TIMER(TIMER := #action_TOF);
+
+// **** outputs ****
+#open_action := (#state = #OPENING) OR ((#state = #POSITIONING) AND #dir_open);
+#close_action := (#state = #CLOSING) OR ((#state = #POSITIONING) AND NOT #dir_open);
+#stop_action := #state = #STOPPING;
+// control_action is set only in OPENING, OPENED, CLOSING, CLOSED
+IF (#state = #OPENING) OR (#state = #OPENED) THEN
+    #control_action := TRUE;
+ELSIF (#state = #CLOSING) OR (#state = #CLOSED) THEN
+    #control_action := FALSE;
 END_IF;
-// 动作超时判断执行情况(即动作未能提前结束)
-IF (NOT #action_TOF.Q) AND #action THEN
-    // 隐含 NOT action_error AND NOT action_success
-    IF #mode = #STOPPING_STATUS THEN
-        // 无阀位时，STOPPING_STATUS 才会延伸到这里
-        // 不作检查，仅仅切换至已停状态
-        #mode := #STOP_STATUS;
-    ELSE
-        // 其余 CLOSING_STATUS OPENNING_STATUS POSITION_STATUS 3种状态
-        // 这3种状态能延伸到这里，一定因为动作失败
-        #action_success := FALSE;
-        #action_error := TRUE;
-        #mode := #STOP_STATUS;
-    END_IF;
-END_IF;
+#valve_error := #fault;
+#VP_error := NOT #VP_ok;
+#VP := #position;
+#moving := #state = #STOPPING OR #state = #CLOSING OR #state = #OPENING OR #state = #POSITIONING;
+#action := #moving;
+
 END_FUNCTION_BLOCK
