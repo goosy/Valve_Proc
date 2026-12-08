@@ -1,0 +1,6 @@
+{
+  "tasks": {
+    "check": "deno run --allow-read tools/check_state.js",
+    "gen": "deno run --allow-read --allow-write=s7pro tools/gen_tester.js"
+  }
+}

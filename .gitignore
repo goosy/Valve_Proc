@@ -1,4 +1,2 @@
-*.zip
-*.zap15
-*.zap16
-/test/test/
+deno.lock
+s7pro/

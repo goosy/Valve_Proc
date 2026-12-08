@@ -1,0 +1,116 @@
+FUNCTION_BLOCK "Valve_EMLT"
+CONST
+    S7_ZERO := 0;
+    S7_SPAN := 27648;
+    S7_AI_MIN := -32768;
+    S7_AI_MIN_WORD := W#16#8000;
+    S7_AI_MAX := 32767;
+    S7_AI_MAX_WORD := W#16#7FFF;
+    WIRE_0 := W#16#0; // no control output
+    WIRE_1 := W#16#1; // one control output
+    WIRE_2 := W#16#2; // two control outputs (open, close)
+    WIRE_3 := W#16#3; // three control outputs (open, close, stop)
+END_CONST
+
+VAR_INPUT
+    ENOpen : BOOL := TRUE;
+    ENClose : BOOL := TRUE;
+    ENStop : BOOL := TRUE;
+    ENVP : BOOL := TRUE;
+    HSO : BOOL;
+    HSC : BOOL;
+    HSS : BOOL;
+    HSR : BOOL;
+    remote : BOOL := TRUE;
+    duration : DINT := 30000;  // full stroke time of the valve, ms
+    mode : WORD := WIRE_2;
+END_VAR
+
+VAR_OUTPUT
+    AI : WORD;
+    iAI AT AI : INT;
+    OP : BOOL;
+    CP : BOOL;
+    RL : BOOL;
+    ER : BOOL;
+END_VAR
+
+VAR
+    opening : BOOL;
+    closing : BOOL;
+    error : BOOL;
+    position : INT := S7_ZERO;
+    step_TON : TON;
+END_VAR
+
+VAR_TEMP
+    step : TIME;
+    iStep AT step : DINT;
+    on_step : BOOL;
+    fully_open : BOOL;    // the valve is at the open end
+    fully_closed : BOOL;  // the valve is at the close end
+END_VAR
+
+BEGIN
+iStep := duration / 550;
+on_step := step_TON.Q;
+step_TON(
+        IN := NOT on_step,
+        PT := step);
+
+IF position >= S7_SPAN THEN
+    position := S7_SPAN;
+    fully_open := TRUE;
+    fully_closed := FALSE;
+ELSIF position <= S7_ZERO THEN
+    position := S7_ZERO;
+    fully_open := FALSE;
+    fully_closed := TRUE;
+ELSE
+    fully_open := FALSE;
+    fully_closed := FALSE;
+END_IF;
+
+IF remote AND NOT error AND on_step THEN
+    IF mode = WIRE_1 THEN // one control output
+        opening := NOT fully_open AND HSR AND ENOpen;
+        closing := NOT fully_closed AND NOT HSR AND ENClose;
+    ELSIF mode = WIRE_2 THEN // two control outputs (open, close)
+        opening := NOT fully_open AND HSO AND ENOpen;
+        closing := NOT fully_closed AND HSC AND ENClose;
+    ELSIF mode = WIRE_3 THEN // three control outputs (open, close, stop)
+        IF (HSS AND ENStop) OR (HSC AND HSO) THEN // stop signal, or open and close at once
+            opening := FALSE;
+            closing := FALSE;
+        ELSIF NOT fully_open AND HSO AND ENOpen THEN
+            opening := TRUE;
+            closing := FALSE;
+        ELSIF NOT fully_closed AND HSC AND ENClose THEN
+            opening := FALSE;
+            closing := TRUE;
+        END_IF;
+        IF fully_open THEN
+            opening := FALSE;
+        ELSIF fully_closed THEN
+            closing := FALSE;
+        END_IF;
+    END_IF;
+    // open the valve
+    IF opening THEN
+        position := position + 50;
+    END_IF;
+    // close the valve
+    IF closing THEN
+        position := position - 50;
+    END_IF;
+END_IF;
+IF ENVP THEN
+    iAI := position;
+ELSE
+    iAI := S7_AI_MIN;
+END_IF;
+OP := fully_open;
+CP := fully_closed;
+RL := remote;
+ER := error;
+END_FUNCTION_BLOCK
