@@ -1,6 +1,6 @@
 FUNCTION_BLOCK "Valve_Proc"
 TITLE='Electric valve actuator, optional position feedback'
-VERSION:'1.3'
+VERSION:'1.4'
 KNOW_HOW_PROTECT
 AUTHOR:Goosy
 NAME:ValvePrc
