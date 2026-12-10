@@ -24,10 +24,11 @@ The electric valve actuator function block Valve_Proc (title `Electric valve act
   - Without a limit switch and without a valid position, a move ends in UNKNOWN when `action_time` has elapsed.
 - The state is kept in the static variable `state`: UNKNOWN 0, STOPED 1, CLOSED 2, OPENED 4, STOPPING 8, CLOSING 16, OPENING 32, POSITIONING 64. There is no state output.
 - A move that does not end at a limit switch goes through STOPPING, which outputs `stop_action` for `signal_time`. This covers a target reached, a target passed, no response, `action_time` elapsed and a valve error. A valve with self-holding coils therefore stops at a position target.
+- Commands are events, filtered before the transitions: while blocked every command is discarded; a command that cannot act is discarded (open while fully open, close while fully closed, position without a valid position or already in the zone); of the commands left only the first in the order stop, open, close, position is kept. Commands are reset when the block ends.
 - The result of an action is given by the flags `action_success` and `action_error`:
   - both are cleared when a command is accepted;
   - both FALSE means the result cannot be judged;
-  - both are FALSE while the valve is blocked (local mode or valve error).
+  - both are FALSE while the valve is blocked (local mode or valve error): they are cleared together with the commands, and a stop that ends while blocked is not judged.
 - Local mode cancels a move at once. A valve error ends a move through STOPPING and does not cancel a running stop.
 - A reversal switches the coils directly, without STOPPING.
 - POSITIONING keeps the direction it started with. If `VP_SP` is moved behind the valve, the move ends in STOPPING with a failure.
@@ -110,7 +111,7 @@ It checks every transition of the state machine in one cycle each, with the 2073
 - A command that is not reset after the call makes the actual value `16#FFFF`.
 - A case in which a timer runs out spans several cycles:
   - the first cycle calls once in UNKNOWN (stops the timers), then once in STOPPING with the `signal_time` and `action_time` of the case (starts them; `TIME_SHORT` for a timer that runs out), and ends the cycle;
-  - once `ARM_WAIT` has elapsed, the case runs and the short timers have run out;
+  - once `ARM_WAIT` has elapsed, the case runs and the short timers have run out. In Step 7 and PCS7 one more call in STOPPING comes first: an SFB TON updates Q only when it is called, and Valve_Proc reads Q before it calls the timer. An IEC timer (Portal) updates Q when it is read, so the Portal test runs the case directly;
   - after the case, one more call in UNKNOWN keeps the short timers from affecting the next case;
   - `ARM_WAIT` must be greater than `TIME_SHORT`; they are 10 ms and 7 ms.
 - Timing the wait: Step 7 and PCS7 use SFC64 (TIME_TCK); the Portal version uses `arm_wait : TON_TIME` in the result DB.

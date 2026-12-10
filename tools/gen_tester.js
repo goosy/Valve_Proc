@@ -316,6 +316,15 @@ END_VAR`;
       END_IF;`;
     const restart_reset = portal ? `\n  ${R}.arm_wait(IN := FALSE, PT := #ARM_WAIT);` : '';
     const disarm = portal ? `\n      ${R}.arm_wait(IN := FALSE, PT := #ARM_WAIT);` : '';
+    // An SFB TON (Step 7, PCS7) updates Q only when it is called, and Valve_Proc
+    // reads Q before it calls the timer: one more call in STOPPING lets the
+    // timers take in that they have run out. An IEC timer (Portal) updates Q
+    // when it is read, so there the extra call would already leave STOPPING.
+    const refresh = portal ? '' : `
+    // an SFB TON updates Q only when it is called
+    ${clear_cmds}
+    ${T}.state := ${STATES.STOPPING};
+    ${call(idle_args)}`;
 
     const setup = portal
         ? `Before compiling, compile Valve_Proc(portal).scl. The blocks are referenced by
@@ -352,7 +361,9 @@ END_VAR`;
 // timers: it runs a cycle in UNKNOWN, which stops them, and one in STOPPING,
 // which starts them, with signal_time and action_time of the case
 // (${TIME_SHORT} ms for a timer that runs out). The case runs in a later cycle,
-// ${ARM_WAIT} ms after arming, so the timers have run out.
+// ${ARM_WAIT} ms after arming, so the timers have run out.${portal ? '' : `
+// Before it, one more call in STOPPING lets the timers take that in: an SFB TON
+// updates Q only when it is called, and Valve_Proc reads Q before calling it.`}
 
 ${inst_db}
 
@@ -474,7 +485,7 @@ ${else_}
   END_IF;
   IF ${L('timed')} THEN
     // wait until the timers have run out
-    ${arm_check}
+    ${arm_check}${refresh}
   END_IF;
 
   // the state and the values retained from the previous cycle

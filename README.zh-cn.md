@@ -24,10 +24,11 @@
   - 既没有限位开关、阀位也无效时，动作到 `action_time` 后进入 UNKNOWN。
 - 状态保存在静态变量 `state` 中：UNKNOWN 0、STOPED 1、CLOSED 2、OPENED 4、STOPPING 8、CLOSING 16、OPENING 32、POSITIONING 64。没有状态输出。
 - 凡不是停在限位开关上的动作结束，都经过 STOPPING，输出 `stop_action` 持续 `signal_time`。这包括到达目标、越过目标、无响应、`action_time` 到时和阀门故障。因此线圈自保持的阀门定位到目标时也能停下。
+- 命令是事件，在转换之前先过滤：blocked 时丢弃全部命令；无法执行的命令被丢弃（全开时的开、全关时的关、阀位无效或已在目标区内时的定位）；剩下的命令按停止、开、关、定位的顺序只保留第一个。命令在块结束时清零。
 - 动作结果用 `action_success`、`action_error` 两个标志表示：
   - 接受命令时两者都清零；
   - 两者都为 FALSE 表示无法判断；
-  - 阀门被阻止（就地或阀门故障）时两者都为 FALSE。
+  - 阀门被阻止（就地或阀门故障）时两者都为 FALSE：它们随命令一起清零，被阻止时结束的停止不作判定。
 - 就地立即取消动作。阀门故障经 STOPPING 结束动作，不取消正在进行的停止。
 - 换向直接切换线圈，不经过 STOPPING。
 - POSITIONING 保持开始时的方向；`VP_SP` 被改到阀门身后时，动作经 STOPPING 结束，判为失败。
@@ -110,7 +111,7 @@ Portal 版不生成符号表，块按名称引用，块号由 Portal 分配。
 - 调用后命令没有被复位时，实际值记为 `16#FFFF`。
 - 有定时器到时的用例跨多个周期：
   - 第一个周期先在 UNKNOWN 下调用一次（停定时器），再在 STOPPING 下以该用例的 `signal_time`、`action_time` 调用一次（启动定时器，要到时的用 `TIME_SHORT`），然后结束本周期；
-  - 等满 `ARM_WAIT` 后运行该用例，此时短定时器已到时；
+  - 等满 `ARM_WAIT` 后运行该用例，此时短定时器已到时。Step 7 和 PCS7 要先在 STOPPING 下再调用一次：SFB 定时器只在调用时更新 Q，而 Valve_Proc 先读 Q、后调用定时器。Portal 的 IEC 定时器在读 Q 时就会更新，所以 Portal 的测试直接运行该用例；
   - 用例运行后再在 UNKNOWN 下调用一次，免得短定时器影响下一个用例；
   - 须 `ARM_WAIT` > `TIME_SHORT`，现为 10 ms 和 7 ms。
 - 等待的计时：Step 7、PCS7 用 SFC64（TIME_TCK）；Portal 版用结果块中的 `arm_wait : TON_TIME`。

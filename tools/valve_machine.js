@@ -13,7 +13,6 @@ export const STATES = {
     STOPPING: 8, CLOSING: 16, OPENING: 32, POSITIONING: 64,
 };
 export const MOVING_STATES = [STATES.STOPPING, STATES.CLOSING, STATES.OPENING, STATES.POSITIONING];
-export const COMMANDS = ['stop_CMD', 'open_CMD', 'close_CMD', 'position_CMD']; // in order of priority
 
 export const read = name => Deno.readTextFileSync(new URL(name, root));
 export const state_name = code => Object.keys(STATES).find(k => STATES[k] === code);
@@ -101,7 +100,7 @@ export function* cases() {
 }
 
 // The position of a raw value, as Valve_Proc computes it, or -100.0 if invalid.
-export const vp_ok = raw => !(raw === -32768 || raw === 32767 || raw > 28000 || raw < -500);
+export const vp_ok = raw => raw < 28000 && raw > -500;
 export const position = raw => vp_ok(raw) ? Math.fround(Math.fround(raw * 100.0) / SPAN_RAW) : -100.0;
 
 // ---- the state machine file ----
@@ -142,6 +141,34 @@ export function parse_machine() {
     return { transitions, actions, choices };
 }
 
+// The Events lines of the file: { names, steps }. names is the command inputs
+// in the order of priority; a step is { discard, cond } or { keep_first: true }.
+function parse_events() {
+    let names = null;
+    const steps = [];
+    for (const raw of read(MACHINE_FILE).split('\n')) {
+        let m;
+        if ((m = raw.match(/^%%\s+events (\w+(?:, \w+)*)$/))) {
+            if (names) throw Error(`${MACHINE_FILE}: more than one events line`);
+            names = m[1].split(', ');
+        } else if ((m = raw.match(/^%%\s+discard (\w+) \[([^\]]+)\]$/))) {
+            steps.push({ discard: m[1], cond: m[2] });
+        } else if (/^%%\s+keep first$/.test(raw)) {
+            steps.push({ keep_first: true });
+        }
+    }
+    if (!names) throw Error(`${MACHINE_FILE}: no events line`);
+    for (const step of steps) {
+        if (step.discard && step.discard !== 'all' && !names.includes(step.discard)) {
+            throw Error(`${MACHINE_FILE}: discard of an unknown event ${step.discard}`);
+        }
+    }
+    return { names, steps };
+}
+const EVENTS = parse_events();
+// the command inputs, in the order of priority
+export const COMMANDS = EVENTS.names;
+
 // The signals of the header of valve_state.schematex.
 function signals(input, data) {
     const s = { ...input, ...data };
@@ -165,10 +192,28 @@ function signals(input, data) {
     const moving = MOVING_STATES.includes(input.state);
     s.signal_over = moving && input.signal_over;
     s.overtime = moving && input.overtime;
-    // rule 2: only the first command is kept
-    const first = COMMANDS.find(c => input[c]);
-    for (const c of COMMANDS) s[c] = c === first;
+    // the command events, filtered as the Events lines of the file say
+    for (const c of EVENTS.names) s[c] = !!input[c];
+    for (const step of EVENTS.steps) {
+        if (step.keep_first) {
+            const first = EVENTS.names.find(c => s[c]);
+            for (const c of EVENTS.names) s[c] = c === first;
+        } else if (condition(step.cond, s)) {
+            for (const c of step.discard === 'all' ? EVENTS.names : [step.discard]) s[c] = false;
+        }
+    }
     return s;
+}
+
+// The value of a condition: terms joined by & within | alternatives, each term
+// a signal, ! for not. No parentheses.
+function condition(expr, s) {
+    return expr.split('|').some(alt => alt.split('&').every(t => {
+        t = t.trim();
+        const key = t.replace('!', '');
+        if (!(key in s)) throw Error('undefined signal ' + key);
+        return t.startsWith('!') ? !s[key] : s[key];
+    }));
 }
 
 // Runs one action on data, with the signals s.
@@ -180,7 +225,7 @@ function act(action, data, s) {
         case 'success': set('action_success', true); set('action_error', false); return;
         case 'fail': set('action_success', false); set('action_error', true); return;
         case 'judge_stop':
-            if (!s.VP_ok) return;
+            if (!s.VP_ok || s.blocked) return;
             if (s.moved) act('fail', data, s);
             else if (s.stop_by_cmd) act('success', data, s);
             return;
@@ -192,8 +237,11 @@ function act(action, data, s) {
     if (expr === 'TRUE') value = true;
     else if (expr === 'FALSE') value = false;
     else if (expr === 'VP < VP_SP') value = s.VP < VP_SP;
-    else if (/^!?\w+$/.test(expr)) value = expr.startsWith('!') ? !s[expr.slice(1)] : s[expr];
-    else throw Error('unknown expression ' + expr);
+    else if (/^!?\w+( & !?\w+)*$/.test(expr)) {
+        const terms = expr.split(' & ').map(t => t.startsWith('!') ? !s[t.slice(1)] : s[t]);
+        if (terms.includes(undefined)) throw Error('undefined value ' + expr);
+        value = terms.every(Boolean);
+    } else throw Error('unknown expression ' + expr);
     if (value === undefined) throw Error('undefined value ' + expr);
     set(name, value);
 }
@@ -208,6 +256,11 @@ export function run_machine(machine, input, taken) {
         restart: false,
     };
     const s = signals(input, data);
+    // rule 6: while blocked the result is cleared before the transitions
+    if (s.blocked) {
+        data.action_success = s.action_success = false;
+        data.action_error = s.action_error = false;
+    }
     const value = term => {
         const key = term.replace('!', '');
         if (!(key in s)) throw Error('undefined signal ' + key);
@@ -232,11 +285,8 @@ export function run_machine(machine, input, taken) {
     }
     for (const a of machine.actions[name].do) act(a, data, s);
     data.state = STATES[name];
-    // rule 6
-    if (s.blocked) {
-        data.action_success = false;
-        data.action_error = false;
-    }
+    // rule 6: no transition sets the result while blocked
+    if (s.blocked && (data.action_success || data.action_error)) throw Error('rule 6 broken in ' + name);
     // outputs that follow from the state and the signals
     data.action = MOVING_STATES.includes(data.state);
     data.valve_error = s.fault;

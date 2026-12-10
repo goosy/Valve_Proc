@@ -222,7 +222,7 @@ VAR
 END_VAR
 
 VAR_TEMP
-    moving : BOOL;           // state is a moving state
+    moving : BOOL;           // curr_state is a moving state
     at_open : BOOL;          // open limit, or VP at 100 without the limit switch
     at_close : BOOL;         // close limit, or VP at 0 without the limit switch
     open_known : BOOL;       // reaching the open limit can be detected
@@ -235,20 +235,17 @@ VAR_TEMP
     moved : BOOL;            // VP has moved FT_zone since last_VP
     signal_over : BOOL;      // signal_time has elapsed
     overtime : BOOL;         // action_time has elapsed
-    stop_request : BOOL;     // valid stop command of this cycle
-    open_request : BOOL;     // valid open command of this cycle
-    close_request : BOOL;    // valid close command of this cycle
-    position_request : BOOL; // valid position command of this cycle
-    entered : BOOL;          // a transition into a moving state was taken
+    cmd_taken : BOOL;        // a command is taken
+    entered : BOOL;          // a moving state is entered
     settle : BOOL;           // the transition goes to SETTLE
+    curr_state : INT;        // state of this cycle, written to state at the end
 END_VAR
 
 BEGIN
 // State machine, implements valve_state.schematex
 
 // **** position feedback ****
-VP_ok := NOT (VP_raw = S7_AI_MIN OR VP_raw = S7_AI_MAX // no measurement
-    OR VP_raw > overflow_SP OR VP_raw < underflow_SP); // overflow
+VP_ok := VP_raw < overflow_SP AND VP_raw > underflow_SP; // also rejects S7_AI_MIN and S7_AI_MAX (no measurement)
 IF VP_ok THEN
     position := (VP_raw - zero_raw)
         * (SPAN - ZERO)
@@ -285,56 +282,48 @@ ELSE
     stalled := VP_ok AND position > last_VP - FT_zone;
 END_IF;
 moved := position >= last_VP + FT_zone OR position <= last_VP - FT_zone;
-
-// Commands are reset as soon as they are read. Of several commands in the same
-// cycle only the first of stop_CMD, open_CMD, close_CMD, position_CMD is kept.
-stop_request := stop_CMD;
-open_request := open_CMD AND NOT stop_request;
-close_request := close_CMD AND NOT stop_request AND NOT open_request;
-position_request := position_CMD AND NOT stop_request AND NOT open_request AND NOT close_request;
-stop_request := stop_request AND NOT blocked;
-open_request := open_request AND NOT blocked AND NOT fully_open;
-close_request := close_request AND NOT blocked AND NOT fully_closed;
-position_request := position_request AND NOT blocked AND VP_ok AND NOT in_zone;
-stop_CMD := FALSE;
-open_CMD := FALSE;
-close_CMD := FALSE;
-position_CMD := FALSE;
-
-// timeout of the moving states
-moving := state = STOPPING OR state = CLOSING OR state = OPENING OR state = POSITIONING;
-signal_TON(IN := moving, PT := signal_DR);
-action_TON(IN := moving, PT := action_DR);
+// the timers as read when the cycle starts (SFB TON: as of the previous call)
 signal_over := signal_TON.Q;
 overtime := action_TON.Q;
 
+// **** events, see Events in valve_state.schematex ****
+// From here on a command is the event left after filtering, not the input.
+IF blocked THEN // every command is discarded, the result is cleared (rule 6)
+    action_success := FALSE;
+    action_error := FALSE;
+    stop_CMD := FALSE;
+    open_CMD := FALSE;
+    close_CMD := FALSE;
+    position_CMD := FALSE;
+END_IF;
+// a command that cannot act is discarded
+open_CMD := open_CMD AND NOT fully_open;
+close_CMD := close_CMD AND NOT fully_closed;
+position_CMD := position_CMD AND VP_ok AND NOT in_zone;
+
 // **** transitions ****
-// The commands come first in every state.
-entered := FALSE;
+// They only set curr_state and the result; state is written at the end.
+// The command event comes first in every state; of several commands only the
+// first is taken.
+curr_state := state;
 settle := FALSE;
-IF stop_request THEN
-    state := STOPPING;
-    entered := TRUE;
-    stop_by_cmd := TRUE;
-    action_success := FALSE;
-    action_error := FALSE;
-ELSIF open_request THEN
-    state := OPENING;
-    entered := TRUE;
-    action_success := FALSE;
-    action_error := FALSE;
-ELSIF close_request THEN
-    state := CLOSING;
-    entered := TRUE;
-    action_success := FALSE;
-    action_error := FALSE;
-ELSIF position_request THEN
-    state := POSITIONING;
-    entered := TRUE;
+cmd_taken := TRUE;
+IF stop_CMD THEN
+    curr_state := STOPPING;
+ELSIF open_CMD THEN
+    curr_state := OPENING;
+ELSIF close_CMD THEN
+    curr_state := CLOSING;
+ELSIF position_CMD THEN
+    curr_state := POSITIONING;
+ELSE
+    cmd_taken := FALSE;
+END_IF;
+IF cmd_taken THEN
     action_success := FALSE;
     action_error := FALSE;
 ELSE
-    CASE state OF
+    CASE curr_state OF
         UNKNOWN:
             settle := fully_open OR fully_closed OR middle;
         STOPED:
@@ -349,7 +338,7 @@ ELSE
                 settle := TRUE;
             ELSIF signal_over THEN
                 settle := TRUE;
-                IF VP_ok THEN // judge_stop
+                IF VP_ok AND NOT fault THEN // judge_stop, not while blocked
                     IF moved THEN
                         action_success := FALSE;
                         action_error := TRUE;
@@ -363,73 +352,57 @@ ELSE
             IF NOT remote THEN
                 settle := TRUE;
             ELSIF fault THEN
-                state := STOPPING;
-                entered := TRUE;
-                stop_by_cmd := FALSE;
+                curr_state := STOPPING;
             ELSIF fully_closed THEN
-                state := CLOSED;
+                curr_state := CLOSED;
                 action_success := TRUE;
                 action_error := FALSE;
             ELSIF (signal_over AND stalled) OR (overtime AND close_known) THEN
-                state := STOPPING;
-                entered := TRUE;
-                stop_by_cmd := FALSE;
+                curr_state := STOPPING;
                 action_success := FALSE;
                 action_error := TRUE;
             ELSIF overtime THEN
-                state := UNKNOWN;
+                curr_state := UNKNOWN;
             END_IF;
         OPENING:
             IF NOT remote THEN
                 settle := TRUE;
             ELSIF fault THEN
-                state := STOPPING;
-                entered := TRUE;
-                stop_by_cmd := FALSE;
+                curr_state := STOPPING;
             ELSIF fully_open THEN
-                state := OPENED;
+                curr_state := OPENED;
                 action_success := TRUE;
                 action_error := FALSE;
             ELSIF (signal_over AND stalled) OR (overtime AND open_known) THEN
-                state := STOPPING;
-                entered := TRUE;
-                stop_by_cmd := FALSE;
+                curr_state := STOPPING;
                 action_success := FALSE;
                 action_error := TRUE;
             ELSIF overtime THEN
-                state := UNKNOWN;
+                curr_state := UNKNOWN;
             END_IF;
         POSITIONING:
             IF NOT remote THEN
                 settle := TRUE;
             ELSIF fault THEN
-                state := STOPPING;
-                entered := TRUE;
-                stop_by_cmd := FALSE;
+                curr_state := STOPPING;
             ELSIF NOT VP_ok THEN
-                state := STOPPING;
-                entered := TRUE;
-                stop_by_cmd := FALSE;
+                curr_state := STOPPING;
                 action_success := FALSE;
                 action_error := TRUE;
             ELSIF fully_open AND dir_open THEN
-                state := OPENED;
+                curr_state := OPENED;
                 action_success := TRUE;
                 action_error := FALSE;
             ELSIF fully_closed AND NOT dir_open THEN
-                state := CLOSED;
+                curr_state := CLOSED;
                 action_success := TRUE;
                 action_error := FALSE;
             ELSIF in_zone THEN
-                state := STOPPING;
-                entered := TRUE;
-                stop_by_cmd := FALSE;
+                curr_state := STOPPING;
                 action_success := TRUE;
                 action_error := FALSE;
             ELSIF passed OR (signal_over AND stalled) OR overtime THEN
-                state := STOPPING;
-                entered := TRUE;
-                stop_by_cmd := FALSE;
+                curr_state := STOPPING;
                 action_success := FALSE;
                 action_error := TRUE;
             END_IF;
@@ -439,49 +412,58 @@ END_IF;
 // SETTLE: the state given by the position feedback
 IF settle THEN
     IF fully_open THEN
-        state := OPENED;
+        curr_state := OPENED;
     ELSIF fully_closed THEN
-        state := CLOSED;
+        curr_state := CLOSED;
     ELSIF middle THEN
-        state := STOPED;
+        curr_state := STOPED;
     ELSE
-        state := UNKNOWN;
+        curr_state := UNKNOWN;
     END_IF;
 END_IF;
 
 // **** entry actions ****
-IF entered THEN // restart_timer
-    signal_TON(IN := FALSE, PT := signal_DR);
-    action_TON(IN := FALSE, PT := action_DR);
+// A moving state is entered when the state changes or a command is taken (a
+// transition from a state to itself is always a command).
+moving := curr_state = STOPPING OR curr_state = CLOSING OR curr_state = OPENING OR curr_state = POSITIONING;
+entered := cmd_taken OR (moving AND curr_state <> state);
+IF entered THEN // restart_timer: the timers are restarted at the end
     last_VP := position;
-    IF state = OPENING THEN
+    IF curr_state = OPENING THEN
         dir_open := TRUE;
-    ELSIF state = CLOSING THEN
+    ELSIF curr_state = CLOSING THEN
         dir_open := FALSE;
-    ELSIF state = POSITIONING THEN
+    ELSIF curr_state = POSITIONING THEN
         dir_open := position < VP_SP;
+    ELSE // STOPPING
+        stop_by_cmd := stop_CMD;
     END_IF;
 END_IF;
 
-IF blocked THEN
-    action_success := FALSE;
-    action_error := FALSE;
-END_IF;
-
 // **** outputs ****
-open_action := (state = OPENING) OR ((state = POSITIONING) AND dir_open);
-close_action := (state = CLOSING) OR ((state = POSITIONING) AND NOT dir_open);
-stop_action := state = STOPPING;
+open_action := (curr_state = OPENING) OR ((curr_state = POSITIONING) AND dir_open);
+close_action := (curr_state = CLOSING) OR ((curr_state = POSITIONING) AND NOT dir_open);
+stop_action := curr_state = STOPPING;
 // control_action is set only in OPENING, OPENED, CLOSING, CLOSED
-IF (state = OPENING) OR (state = OPENED) THEN
+IF (curr_state = OPENING) OR (curr_state = OPENED) THEN
     control_action := TRUE;
-ELSIF (state = CLOSING) OR (state = CLOSED) THEN
+ELSIF (curr_state = CLOSING) OR (curr_state = CLOSED) THEN
     control_action := FALSE;
 END_IF;
 valve_error := fault;
 VP_error := NOT VP_ok;
 VP := position;
-moving := state = STOPPING OR state = CLOSING OR state = OPENING OR state = POSITIONING;
 action := moving;
+
+// **** end of cycle ****
+state := curr_state;
+// the timers run in a moving state; on entry they are reset for this cycle
+signal_TON(IN := moving AND NOT entered, PT := signal_DR);
+action_TON(IN := moving AND NOT entered, PT := action_DR);
+// the commands are reset when the block ends
+stop_CMD := FALSE;
+open_CMD := FALSE;
+close_CMD := FALSE;
+position_CMD := FALSE;
 
 END_FUNCTION_BLOCK

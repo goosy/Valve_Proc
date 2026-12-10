@@ -52,28 +52,30 @@ const CONSTS = {
 // temporary and other variables the SCL needs to exist
 const TEMPS = Object.fromEntries([
     'moving', 'at_open', 'at_close', 'open_known', 'close_known', 'fault', 'blocked', 'in_zone', 'passed',
-    'stalled', 'moved', 'signal_over', 'overtime', 'stop_request', 'open_request', 'close_request',
-    'position_request', 'entered', 'settle', 'VP_ok', 'fully_open', 'fully_closed', 'middle',
+    'stalled', 'moved', 'signal_over', 'overtime', 'cmd_taken', 'entered', 'settle', 'curr_state',
+    'VP_ok', 'fully_open', 'fully_closed', 'middle',
     'open_action', 'close_action', 'stop_action', 'valve_error', 'VP_error', 'action',
 ].map(n => [n, false]));
 
-// The first call of each TON reports its timer; a later call with IN := FALSE restarts it.
+// The TONs hold the result of the previous cycle, which ran in the state of the
+// case: signal_over and overtime of the case if it is a moving state, FALSE
+// otherwise. Each TON must be called once; a call with IN := FALSE that leaves a
+// moving state restarts it.
 function run_scl(fn, input) {
+    const moving = MOVING_STATES.includes(input.state);
     const data = {
         ...TEMPS, ...input, position: 0, VP: 0,
         zero_raw: 0, span_raw: 27648, overflow_SP: 28000, underflow_SP: -500, VP_SP: 50.0, FT_zone: 0.5,
-        signal_TON: { Q: false }, action_TON: { Q: false },
+        signal_TON: { Q: moving && input.signal_over }, action_TON: { Q: moving && input.overtime },
     };
-    const first = { signal: true, action: true }, restarted = { signal: false, action: false };
-    fn(data, CONSTS, (timer, on) => {
-        if (first[timer]) {
-            first[timer] = false;
-            data[`${timer}_TON`].Q = on && (timer === 'signal' ? input.signal_over : input.overtime);
-        } else if (!on) {
-            restarted[timer] = true;
-        }
-    });
-    return { ...data, restart: restarted.signal && restarted.action, half_restart: restarted.signal !== restarted.action };
+    const calls = { signal: [], action: [] };
+    fn(data, CONSTS, (timer, on) => calls[timer].push(on));
+    const moving_after = MOVING_STATES.includes(data.state);
+    const restarted = { signal: moving_after && calls.signal[0] === false, action: moving_after && calls.action[0] === false };
+    return {
+        ...data, restart: restarted.signal && restarted.action, half_restart: restarted.signal !== restarted.action,
+        bad_ton_calls: calls.signal.length !== 1 || calls.action.length !== 1,
+    };
 }
 
 const machine = parse_machine();
@@ -91,6 +93,7 @@ for (const variant of VARIANTS) {
             ? Math.abs(expected[k] - actual[k]) > 1e-3 : expected[k] !== actual[k]);
         if (MOVING_STATES.includes(expected.state) && expected.restart !== actual.restart) keys.push('restart');
         if (actual.half_restart) keys.push('half_restart');
+        if (actual.bad_ton_calls) keys.push('bad_ton_calls');
         const cmds = COMMANDS.filter(c => actual[c]);
         if (cmds.length) keys.push('commands_not_reset');
         if (expected.restart && Math.abs(expected.last_VP - actual.last_VP) > 1e-3) keys.push('last_VP');
