@@ -30,7 +30,8 @@ The electric valve actuator function block Valve_Proc (title `Electric valve act
   - both are cleared when a command is accepted;
   - both FALSE means the result cannot be judged;
   - both are FALSE while the valve is blocked (local mode or valve error): the Prologue clears them together with the commands, and a stop that ends while blocked is not judged.
-- Local mode cancels a move at once. A valve error ends a move through STOPPING and does not cancel a running stop.
+- Local mode cancels a move at once. In local mode a valve between the ends is UNKNOWN: it may be moved locally, so the block cannot tell a stop from a move. UNKNOWN therefore means that the block does not know the state of the valve: the position is unknown, or the valve is between the ends in local mode.
+- A valve error ends a move through STOPPING and does not cancel a running stop.
 - A reversal switches the coils directly, without STOPPING.
 - POSITIONING keeps the direction it started with. If `VP_SP` is moved behind the valve, the move ends in STOPPING with a failure.
 - `control_action` (a valve with one control output) is set only in OPENING, OPENED, CLOSING and CLOSED. Stop and positioning have no meaning for such a valve.

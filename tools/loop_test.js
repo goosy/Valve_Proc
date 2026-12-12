@@ -138,12 +138,12 @@ export const SCENARIOS = [
         }],
     },
     {
-        title: 'local mode while opening: cancelled at once',
+        title: 'local mode while opening: cancelled at once, the state is unknown',
         steps: [{
             note: 'open_CMD, up to 30 %', cmd: 'open', until: { VP: [30.0, 100.0] }, check: { state: 'OPENING' },
         }, {
             note: 'the emulator goes local', emlt: { remote: false },
-            until: { state: 'STOPED' }, timeout: 1000, never: { stop_action: true },
+            until: { state: 'UNKNOWN' }, timeout: 1000, never: { stop_action: true },
             check: { ...STOPPED_CLEAN, action_success: false, action_error: false, VP: [30.0, 31.0] },
         }],
     },

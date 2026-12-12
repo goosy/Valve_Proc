@@ -68,7 +68,7 @@ VAR_TEMP
     at_close : Bool;         // close limit, or VP at 0 without the limit switch
     open_known : Bool;       // reaching the open limit can be detected
     close_known : Bool;      // reaching the close limit can be detected
-    lost : Bool;             // the position is unknown
+    lost : Bool;             // the state of the valve is unknown
     fault : Bool;            // valve error
     blocked : Bool;          // local mode or valve error
     in_zone : Bool;          // VP within FT_zone of VP_SP
@@ -137,7 +137,7 @@ END_IF;
 #fully_open := #at_open AND NOT #at_close;
 #fully_closed := #at_close AND NOT #at_open;
 #middle := #open_known AND #close_known AND NOT #at_open AND NOT #at_close;
-#lost := NOT #fully_open AND NOT #fully_closed AND NOT #middle;
+#lost := NOT #fully_open AND NOT #fully_closed AND NOT (#middle AND #remote);
 #fault := #error OR (#CP AND #OP);
 #blocked := NOT #remote OR #fault;
 #in_zone := #VP_ok AND #position >= #VP_SP - #FT_zone AND #position <= #VP_SP + #FT_zone;
@@ -189,7 +189,7 @@ ELSE
         #UNKNOWN:
             #settle := NOT #lost;
         #STOPED:
-            #settle := NOT #middle;
+            #settle := NOT #middle OR NOT #remote;
         #CLOSED:
             #settle := NOT #fully_closed;
         #OPENED:
@@ -277,7 +277,7 @@ IF #settle THEN
         #curr_state := #OPENED;
     ELSIF #fully_closed THEN
         #curr_state := #CLOSED;
-    ELSIF #middle THEN
+    ELSIF #middle AND #remote THEN
         #curr_state := #STOPED;
     ELSE
         #curr_state := #UNKNOWN;

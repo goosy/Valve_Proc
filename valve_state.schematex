@@ -50,7 +50,7 @@ stateDiagram-v2
 %%   fully_open := at_open & !at_close
 %%   fully_closed := at_close & !at_open
 %%   middle := open_known & close_known & !at_open & !at_close
-%%   lost := !fully_open & !fully_closed & !middle
+%%   lost := !fully_open & !fully_closed & !(middle & remote)
 %%   fault := error | CP & OP
 %%   blocked := !remote | fault
 %%   in_zone := VP_ok & VP >= VP_SP - FT_zone & VP <= VP_SP + FT_zone
@@ -68,8 +68,8 @@ stateDiagram-v2
 %%   position_CMD := position_CMD & !stop_CMD & !open_CMD & !close_CMD
 %%
 %%   at_open and at_close: an unwired limit switch is replaced by the position.
-%%   fully_open, fully_closed and middle are output; lost means the position is
-%%   unknown. fault is output as valve_error. in_zone: the position is within
+%%   fully_open, fully_closed and middle are output. lost: the block does not
+%%   know the state of the valve, see UNKNOWN below. fault is output as valve_error. in_zone: the position is within
 %%   FT_zone of VP_SP. passed: the target is behind the move, e.g. VP_SP was
 %%   changed. stalled: the position has not moved FT_zone in the direction of
 %%   the move since last_VP. moved: the position has moved FT_zone since last_VP.
@@ -93,6 +93,10 @@ stateDiagram-v2
 %% State values, kept in the static variable state
 %%   UNKNOWN 0, STOPED 1, CLOSED 2, OPENED 4, STOPPING 8, CLOSING 16, OPENING 32,
 %%   POSITIONING 64
+%%   UNKNOWN means the block does not know the state of the valve: the position
+%%   is unknown, or the valve is between the ends in local mode, where it may be
+%%   moved locally and the block cannot tell STOPED from a move. STOPED is the
+%%   middle position in remote mode only.
 %%
 %% Inputs (read-only here)
 %%   CP_wired, OP_wired  the limit switch is wired, default TRUE
@@ -133,7 +137,7 @@ state VALVE_STATE {
   state SETTLE <<choice>>
   SETTLE --> OPENED : [fully_open]
   SETTLE --> CLOSED : [fully_closed]
-  SETTLE --> STOPED : [middle]
+  SETTLE --> STOPED : [middle & remote]
   SETTLE --> UNKNOWN : [lost]
 
   %% ---- resting states ----
@@ -156,7 +160,7 @@ state VALVE_STATE {
   STOPED --> OPENING : open_CMD / clear_result
   STOPED --> CLOSING : close_CMD / clear_result
   STOPED --> POSITIONING : position_CMD / clear_result
-  STOPED --> SETTLE : !middle
+  STOPED --> SETTLE : !middle, !remote
 
   state CLOSED {
     do / open_action := FALSE, close_action := FALSE, stop_action := FALSE, control_action := FALSE
