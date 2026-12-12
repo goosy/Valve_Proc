@@ -4,8 +4,8 @@
 //
 // Every case of valve_machine.js cases() is run for one PLC cycle, once through
 // the state machine file and once through each SCL file, and the values after
-// the cycle are compared. The exit code is 1 when they differ or when a
-// transition of the state machine is never taken.
+// the cycle, the commands among them, are compared. The exit code is 1 when
+// they differ or when a transition of the state machine is never taken.
 //
 // Limits: the SCL is translated to JavaScript with regular expressions, so only
 // the constructs used today are understood (CASE, IF/ELSIF/ELSE, AND/OR/NOT,
@@ -20,6 +20,7 @@ const VARIANTS = ['step7', 'portal', 'pcs7'];
 const OUTPUTS = [
     'state', 'open_action', 'close_action', 'stop_action', 'control_action', 'action_success', 'action_error',
     'action', 'valve_error', 'VP_error', 'VP', 'dir_open', 'stop_by_cmd', 'fully_open', 'fully_closed', 'middle',
+    ...COMMANDS,
 ];
 
 function load_scl(variant) {
@@ -51,7 +52,7 @@ const CONSTS = {
 };
 // temporary and other variables the SCL needs to exist
 const TEMPS = Object.fromEntries([
-    'moving', 'at_open', 'at_close', 'open_known', 'close_known', 'fault', 'blocked', 'in_zone', 'passed',
+    'moving', 'at_open', 'at_close', 'open_known', 'close_known', 'lost', 'fault', 'blocked', 'in_zone', 'passed',
     'stalled', 'moved', 'signal_over', 'overtime', 'cmd_taken', 'entered', 'settle', 'curr_state',
     'VP_ok', 'fully_open', 'fully_closed', 'middle',
     'open_action', 'close_action', 'stop_action', 'valve_error', 'VP_error', 'action',
@@ -94,8 +95,6 @@ for (const variant of VARIANTS) {
         if (MOVING_STATES.includes(expected.state) && expected.restart !== actual.restart) keys.push('restart');
         if (actual.half_restart) keys.push('half_restart');
         if (actual.bad_ton_calls) keys.push('bad_ton_calls');
-        const cmds = COMMANDS.filter(c => actual[c]);
-        if (cmds.length) keys.push('commands_not_reset');
         if (expected.restart && Math.abs(expected.last_VP - actual.last_VP) > 1e-3) keys.push('last_VP');
         if (!keys.length) continue;
         const key = `${state_name(input.state)}: `

@@ -2,8 +2,9 @@
 //
 // It runs the state machine for one PLC cycle and gives the expected outputs.
 // Used by check_state.js and gen_tester.js. The state machine file may only use
-// the syntax described in its header. The signals of the header are computed
-// here from the inputs of the case (see signals()).
+// the syntax described in its header. The Prologue and the Epilogue are read
+// from the header and run in their order; the other names of the header are
+// computed here from the inputs of the case (see run_machine()).
 
 // the root of the repository, which holds the state machine and SCL files
 const root = new URL('../', import.meta.url);
@@ -141,159 +142,99 @@ export function parse_machine() {
     return { transitions, actions, choices };
 }
 
-// The Events lines of the file: { names, steps }. names is the command inputs
-// in the order of priority; a step is { discard, cond } or { keep_first: true }.
-function parse_events() {
-    let names = null;
-    const steps = [];
+// The assignments of a section (Prologue or Epilogue) of the header of the
+// file, in their order: [{ name, expr }]. The section ends at the next section
+// title.
+function parse_section(title) {
+    const list = [];
+    let inside = false;
     for (const raw of read(MACHINE_FILE).split('\n')) {
-        let m;
-        if ((m = raw.match(/^%%\s+events (\w+(?:, \w+)*)$/))) {
-            if (names) throw Error(`${MACHINE_FILE}: more than one events line`);
-            names = m[1].split(', ');
-        } else if ((m = raw.match(/^%%\s+discard (\w+) \[([^\]]+)\]$/))) {
-            steps.push({ discard: m[1], cond: m[2] });
-        } else if (/^%%\s+keep first$/.test(raw)) {
-            steps.push({ keep_first: true });
-        }
+        if (/^%% \S/.test(raw)) inside = raw === `%% ${title}`;
+        const m = inside && raw.match(/^%%\s+(\w+) := (.+)$/);
+        if (m) list.push({ name: m[1], expr: m[2].trim() });
     }
-    if (!names) throw Error(`${MACHINE_FILE}: no events line`);
-    for (const step of steps) {
-        if (step.discard && step.discard !== 'all' && !names.includes(step.discard)) {
-            throw Error(`${MACHINE_FILE}: discard of an unknown event ${step.discard}`);
-        }
-    }
-    return { names, steps };
+    if (!list.length) throw Error(`${MACHINE_FILE}: no assignments in ${title}`);
+    return list;
 }
-const EVENTS = parse_events();
+const PROLOGUE = parse_section('Prologue');
+const EPILOGUE = parse_section('Epilogue');
+
 // the command inputs, in the order of priority
-export const COMMANDS = EVENTS.names;
+export const COMMANDS = ['stop_CMD', 'open_CMD', 'close_CMD', 'position_CMD'];
 
-// The signals of the header of valve_state.schematex.
-function signals(input, data) {
-    const s = { ...input, ...data };
-    s.VP_ok = vp_ok(input.VP_raw);
-    s.VP = position(input.VP_raw);
-    s.at_open = input.OP_wired ? input.OP : s.VP_ok && s.VP >= 100.0 - FT_ZONE;
-    s.at_close = input.CP_wired ? input.CP : s.VP_ok && s.VP <= 0.0 + FT_ZONE;
-    s.open_known = input.OP_wired || s.VP_ok;
-    s.close_known = input.CP_wired || s.VP_ok;
-    s.fully_open = s.at_open && !s.at_close;
-    s.fully_closed = s.at_close && !s.at_open;
-    s.middle = s.open_known && s.close_known && !s.at_open && !s.at_close;
-    s.lost = !s.fully_open && !s.fully_closed && !s.middle;
-    s.fault = input.error || (input.CP && input.OP);
-    s.blocked = !input.remote || s.fault;
-    s.in_zone = s.VP_ok && s.VP >= VP_SP - FT_ZONE && s.VP <= VP_SP + FT_ZONE;
-    s.passed = data.dir_open ? s.VP > VP_SP + FT_ZONE : s.VP < VP_SP - FT_ZONE;
-    s.stalled = s.VP_ok && (data.dir_open ? s.VP < data.last_VP + FT_ZONE : s.VP > data.last_VP - FT_ZONE);
-    s.moved = s.VP >= data.last_VP + FT_ZONE || s.VP <= data.last_VP - FT_ZONE;
-    // timers only run in a moving state
-    const moving = MOVING_STATES.includes(input.state);
-    s.signal_over = moving && input.signal_over;
-    s.overtime = moving && input.overtime;
-    // the command events, filtered as the Events lines of the file say
-    for (const c of EVENTS.names) s[c] = !!input[c];
-    for (const step of EVENTS.steps) {
-        if (step.keep_first) {
-            const first = EVENTS.names.find(c => s[c]);
-            for (const c of EVENTS.names) s[c] = c === first;
-        } else if (condition(step.cond, s)) {
-            for (const c of step.discard === 'all' ? EVENTS.names : [step.discard]) s[c] = false;
-        }
-    }
-    return s;
+// The value of an expression of the file (see Syntax in its header) with the
+// values v. It is translated to JavaScript, whose operators bind like the ones
+// of the file: ! before comparisons only on a name or in parentheses.
+const compiled = {};
+function evaluate(expr, v) {
+    compiled[expr] ??= new Function('$', 'return ' + expr
+        .replace(/&/g, '&&').replace(/\|/g, '||')
+        .replace(/\b[A-Za-z_]\w*\b/g, n => n === 'TRUE' ? 'true' : n === 'FALSE' ? 'false' : `$('${n}')`));
+    return compiled[expr](name => {
+        if (v[name] === undefined) throw Error(`undefined name ${name} in ${expr}`);
+        return v[name];
+    });
 }
 
-// The value of a condition: terms joined by & within | alternatives, each term
-// a signal, ! for not. No parentheses.
-function condition(expr, s) {
-    return expr.split('|').some(alt => alt.split('&').every(t => {
-        t = t.trim();
-        const key = t.replace('!', '');
-        if (!(key in s)) throw Error('undefined signal ' + key);
-        return t.startsWith('!') ? !s[key] : s[key];
-    }));
-}
-
-// Runs one action on data, with the signals s.
-function act(action, data, s) {
-    const set = (name, value) => { data[name] = value; s[name] = value; };
+// Runs one action on v.
+function act(action, v) {
     switch (action) {
-        case 'restart_timer': data.restart = true; set('last_VP', s.VP); return;
-        case 'clear_result': set('action_success', false); set('action_error', false); return;
-        case 'success': set('action_success', true); set('action_error', false); return;
-        case 'fail': set('action_success', false); set('action_error', true); return;
+        case 'restart_timer': v.restart = true; v.last_VP = v.VP; return;
+        case 'clear_result': v.action_success = false; v.action_error = false; return;
+        case 'success': v.action_success = true; v.action_error = false; return;
+        case 'fail': v.action_success = false; v.action_error = true; return;
         case 'judge_stop':
-            if (!s.VP_ok || s.blocked) return;
-            if (s.moved) act('fail', data, s);
-            else if (s.stop_by_cmd) act('success', data, s);
+            if (!v.VP_ok || v.blocked) return;
+            if (v.moved) act('fail', v);
+            else if (v.stop_by_cmd) act('success', v);
             return;
     }
     const m = action.match(/^(\w+) := (.+)$/);
     if (!m) throw Error('unknown action ' + action);
-    const [, name, expr] = m;
-    let value;
-    if (expr === 'TRUE') value = true;
-    else if (expr === 'FALSE') value = false;
-    else if (expr === 'VP < VP_SP') value = s.VP < VP_SP;
-    else if (/^!?\w+( & !?\w+)*$/.test(expr)) {
-        const terms = expr.split(' & ').map(t => t.startsWith('!') ? !s[t.slice(1)] : s[t]);
-        if (terms.includes(undefined)) throw Error('undefined value ' + expr);
-        value = terms.every(Boolean);
-    } else throw Error('unknown expression ' + expr);
-    if (value === undefined) throw Error('undefined value ' + expr);
-    set(name, value);
+    v[m[1]] = evaluate(m[2], v);
 }
 
 // One PLC cycle. Adds the transitions taken to the set taken, if given.
 // Returns the values after the cycle; restart tells whether the timers are
 // restarted.
 export function run_machine(machine, input, taken) {
-    const data = {
-        state: input.state, dir_open: input.dir_open, stop_by_cmd: input.stop_by_cmd, last_VP: input.last_VP,
-        control_action: input.control_action, action_success: input.action_success, action_error: input.action_error,
-        restart: false,
-    };
-    const s = signals(input, data);
-    // rule 6: while blocked the result is cleared before the transitions
-    if (s.blocked) {
-        data.action_success = s.action_success = false;
-        data.action_error = s.action_error = false;
-    }
-    const value = term => {
-        const key = term.replace('!', '');
-        if (!(key in s)) throw Error('undefined signal ' + key);
-        return term.startsWith('!') ? !s[key] : s[key];
-    };
+    const moving = MOVING_STATES.includes(input.state);
+    const v = { ...input, VP_SP, FT_zone: FT_ZONE, restart: false };
+    // the other names of the header
+    v.VP_ok = vp_ok(input.VP_raw);
+    v.VP = position(input.VP_raw);
+    // timers only run in a moving state
+    v.signal_over = moving && input.signal_over;
+    v.overtime = moving && input.overtime;
+    for (const { name, expr } of PROLOGUE) v[name] = evaluate(expr, v);
+    // the Prologue leaves at most one command, so command transitions exclude each other
+    if (COMMANDS.filter(c => v[c]).length > 1) throw Error('more than one command after the Prologue');
+    const value = term => evaluate(term, v);
     const find = name => (machine.transitions[name] ?? []).find(t =>
         (t.events.length === 0 || t.events.some(value)) && t.guard.every(value));
     let name = state_name(input.state);
     let t = find(name);
     if (t) {
         taken?.add(t);
-        for (const a of t.actions) act(a, data, s);
+        for (const a of t.actions) act(a, v);
         name = t.to;
         if (machine.choices.has(name)) {
             t = find(name);
             if (!t) throw Error('no way out of ' + name);
             taken?.add(t);
-            for (const a of t.actions) act(a, data, s);
+            for (const a of t.actions) act(a, v);
             name = t.to;
         }
-        for (const a of machine.actions[name].entry) act(a, data, s);
+        for (const a of machine.actions[name].entry) act(a, v);
     }
-    for (const a of machine.actions[name].do) act(a, data, s);
-    data.state = STATES[name];
-    // rule 6: no transition sets the result while blocked
-    if (s.blocked && (data.action_success || data.action_error)) throw Error('rule 6 broken in ' + name);
+    for (const a of machine.actions[name].do) act(a, v);
+    v.state = STATES[name];
+    // rule 5: no transition sets the result while blocked
+    if (v.blocked && (v.action_success || v.action_error)) throw Error('rule 5 broken in ' + name);
+    for (const { name, expr } of EPILOGUE) v[name] = evaluate(expr, v);
     // outputs that follow from the state and the signals
-    data.action = MOVING_STATES.includes(data.state);
-    data.valve_error = s.fault;
-    data.VP_error = !s.VP_ok;
-    data.VP = s.VP;
-    data.fully_open = s.fully_open;
-    data.fully_closed = s.fully_closed;
-    data.middle = s.middle;
-    return data;
+    v.action = MOVING_STATES.includes(v.state);
+    v.valve_error = v.fault;
+    v.VP_error = !v.VP_ok;
+    return v;
 }

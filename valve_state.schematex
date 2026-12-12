@@ -1,51 +1,94 @@
 stateDiagram-v2
 
 %% State machine of Valve_Proc (draft). One file covers every valve, with or
-%% without limit switches or position feedback: the signals below hide the
-%% difference. The SCL files follow this file.
+%% without limit switches or position feedback: the signals of the Prologue hide
+%% the difference. The SCL files and valve_state.drawio follow it. After a
+%% change, "deno task check" checks the SCL files.
 %%
-%% Syntax: FROM --> TO : event, event [condition] / action
-%%   ! not, & and, | or, c ? a : b selects a if c, else b. One of several events
-%%   is enough, the condition applies to all of them: (event | event) & condition.
-%%   Other conditions go on a line of their own.
+%% Syntax
+%%   FROM --> TO : event, event [condition] / action
+%%     ! not, & and, | or. One of several events is enough, the condition
+%%     applies to all of them: (event | event) & condition. Other conditions go
+%%     on a line of their own.
+%%   name := expression
+%%     an assignment of an action, the Prologue or the Epilogue. Besides the
+%%     operators above: comparisons and arithmetic on REAL, c ? a : b selects a
+%%     if c, else b, and parentheses. ! only applies to a name or to an
+%%     expression in parentheses.
 %%
 %% Rules
-%%   1. Every PLC cycle takes at most one transition. Within a state the first
-%%      matching line wins, so the order of the lines is the priority.
-%%   2. The commands are events, filtered before the transitions (see Events).
-%%      They are reset when the block ends.
-%%   3. "entry" runs once when the state is entered, "do" runs in every cycle while
+%%   1. Every PLC cycle runs the Prologue, then at most one transition, then the
+%%      Epilogue. Within a state the first matching transition wins, so the
+%%      order of the lines is the priority. The two share the work: the Prologue
+%%      settles the conflicts that hold in every state or that an order cannot
+%%      express (several commands, a command while blocked), the order of the
+%%      lines settles the conflicts that only arise within a state.
+%%   2. "entry" runs once when the state is entered, "do" runs in every cycle while
 %%      the state is active. The action of a transition runs before both. A
 %%      transition from a state to itself runs "entry" again.
-%%   4. SETTLE is a choice: the transition into it ends, in the same cycle, in the
+%%   3. SETTLE is a choice: the transition into it ends, in the same cycle, in the
 %%      state given by the position feedback. It counts as one transition.
-%%   5. A PLC restart is not a transition: the state machine continues with the
+%%   4. A PLC restart is not a transition: the state machine continues with the
 %%      retained state and variables. [*] only applies to a new instance DB.
-%%   6. While blocked, action_success and action_error are cleared before the
-%%      transitions, together with the commands (see Events), and no transition
-%%      sets them: judge_stop does nothing while blocked.
-%%   7. A reversal (OPENING <-> CLOSING, or a new POSITIONING in the other
+%%   5. While blocked, the Prologue clears action_success and action_error, and
+%%      no transition sets them: judge_stop does nothing while blocked.
+%%   6. A reversal (OPENING <-> CLOSING, or a new POSITIONING in the other
 %%      direction) switches the coils directly, without STOPPING.
-%%   8. Whether the position is known may change while running (VP_ok), so there
+%%   7. Whether the position is known may change while running (VP_ok), so there
 %%      is no separate machine for a valve without feedback.
 %%
-%% Events
-%%   Before the transitions, the commands are filtered by the lines below, in
-%%   their order. The tools read these lines.
+%% Prologue
+%%   Runs before the transitions, line by line in this order. A later line,
+%%   the transitions and the actions see the value an earlier line assigned:
+%%   from here on a command name stands for the filtered command, not the input.
+%%   The tools read these lines.
 %%
-%%   events stop_CMD, open_CMD, close_CMD, position_CMD
-%%   discard all [blocked]
-%%   discard open_CMD [fully_open]
-%%   discard close_CMD [fully_closed]
-%%   discard position_CMD [!VP_ok | in_zone]
-%%   keep first
+%%   at_open := OP_wired ? OP : VP_ok & VP >= 100.0 - FT_zone
+%%   at_close := CP_wired ? CP : VP_ok & VP <= 0.0 + FT_zone
+%%   open_known := OP_wired | VP_ok
+%%   close_known := CP_wired | VP_ok
+%%   fully_open := at_open & !at_close
+%%   fully_closed := at_close & !at_open
+%%   middle := open_known & close_known & !at_open & !at_close
+%%   lost := !fully_open & !fully_closed & !middle
+%%   fault := error | CP & OP
+%%   blocked := !remote | fault
+%%   in_zone := VP_ok & VP >= VP_SP - FT_zone & VP <= VP_SP + FT_zone
+%%   passed := dir_open ? VP > VP_SP + FT_zone : VP < VP_SP - FT_zone
+%%   stalled := VP_ok & (dir_open ? VP < last_VP + FT_zone : VP > last_VP - FT_zone)
+%%   moved := VP >= last_VP + FT_zone | VP <= last_VP - FT_zone
+%%   action_success := action_success & !blocked
+%%   action_error := action_error & !blocked
+%%   stop_CMD := stop_CMD & !blocked
+%%   open_CMD := open_CMD & !blocked & !fully_open
+%%   close_CMD := close_CMD & !blocked & !fully_closed
+%%   position_CMD := position_CMD & !blocked & VP_ok & !in_zone
+%%   open_CMD := open_CMD & !stop_CMD
+%%   close_CMD := close_CMD & !stop_CMD & !open_CMD
+%%   position_CMD := position_CMD & !stop_CMD & !open_CMD & !close_CMD
 %%
-%%   events      the command inputs, in the order of priority
-%%   discard     drop the event (all: every event) while the condition holds
-%%   keep first  keep only the first event left
-%%   So a cycle has at most one command event, and a discarded command does not
-%%   hide the ones after it. In transitions and actions, a command name stands
-%%   for this event, not for the input.
+%%   at_open and at_close: an unwired limit switch is replaced by the position.
+%%   fully_open, fully_closed and middle are output; lost means the position is
+%%   unknown. fault is output as valve_error. in_zone: the position is within
+%%   FT_zone of VP_SP. passed: the target is behind the move, e.g. VP_SP was
+%%   changed. stalled: the position has not moved FT_zone in the direction of
+%%   the move since last_VP. moved: the position has moved FT_zone since last_VP.
+%%   While blocked every command is discarded and the result is cleared (rule
+%%   5). A command that cannot act is discarded: open while fully open, close
+%%   while fully closed, position without a valid position or already in the
+%%   zone. The last three lines keep at most one command per cycle, in the order
+%%   stop_CMD, open_CMD, close_CMD, position_CMD; a discarded command does not
+%%   hide the ones after it. So the command transitions of a state exclude each
+%%   other, and their order among themselves does not matter.
+%%
+%% Epilogue
+%%   Runs after the transitions and the actions, line by line in this order.
+%%   The tools read these lines.
+%%
+%%   stop_CMD := FALSE
+%%   open_CMD := FALSE
+%%   close_CMD := FALSE
+%%   position_CMD := FALSE
 %%
 %% State values, kept in the static variable state
 %%   UNKNOWN 0, STOPED 1, CLOSED 2, OPENED 4, STOPPING 8, CLOSING 16, OPENING 32,
@@ -54,23 +97,9 @@ stateDiagram-v2
 %% Inputs (read-only here)
 %%   CP_wired, OP_wired  the limit switch is wired, default TRUE
 %%
-%% Signals
+%% Other names
 %%   VP_ok         the position feedback is valid, output VP_error := !VP_ok
-%%   at_open       OP_wired ? OP : (VP_ok & VP >= 100.0 - FT_zone)
-%%   at_close      CP_wired ? CP : (VP_ok & VP <= 0.0 + FT_zone)
-%%   fully_open    at_open & !at_close
-%%   fully_closed  at_close & !at_open
-%%   middle        open_known & close_known & !at_open & !at_close
-%%   lost          !fully_open & !fully_closed & !middle (position unknown)
-%%   open_known    OP_wired | VP_ok
-%%   close_known   CP_wired | VP_ok
-%%   fault         error | (CP & OP), output valve_error
-%%   blocked       !remote | fault
-%%   in_zone       VP_ok & VP >= VP_SP - FT_zone & VP <= VP_SP + FT_zone
-%%   passed        dir_open ? VP > VP_SP + FT_zone : VP < VP_SP - FT_zone
-%%                 (the target is behind the move, e.g. VP_SP was changed)
-%%   stalled       VP_ok & (dir_open ? VP < last_VP + FT_zone : VP > last_VP - FT_zone)
-%%   moved         VP >= last_VP + FT_zone | VP <= last_VP - FT_zone
+%%   VP            the position, scaled from the raw value
 %%   signal_over   the signal timer has run out, as read when the cycle starts
 %%   overtime      the action timer has run out, as read when the cycle starts
 %%                 (both count from the end of the cycle of the last restart_timer;

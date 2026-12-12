@@ -24,11 +24,12 @@ The electric valve actuator function block Valve_Proc (title `Electric valve act
   - Without a limit switch and without a valid position, a move ends in UNKNOWN when `action_time` has elapsed.
 - The state is kept in the static variable `state`: UNKNOWN 0, STOPED 1, CLOSED 2, OPENED 4, STOPPING 8, CLOSING 16, OPENING 32, POSITIONING 64. There is no state output.
 - A move that does not end at a limit switch goes through STOPPING, which outputs `stop_action` for `signal_time`. This covers a target reached, a target passed, no response, `action_time` elapsed and a valve error. A valve with self-holding coils therefore stops at a position target.
-- Commands are events, filtered before the transitions: while blocked every command is discarded; a command that cannot act is discarded (open while fully open, close while fully closed, position without a valid position or already in the zone); of the commands left only the first in the order stop, open, close, position is kept. Commands are reset when the block ends.
+- Every cycle runs the Prologue, at most one transition, then the Epilogue, all given in the header of `valve_state.schematex` as assignments. The Prologue derives the signals and filters the commands; the Epilogue resets the commands.
+- The commands are filtered in the Prologue: while blocked every command is discarded; a command that cannot act is discarded (open while fully open, close while fully closed, position without a valid position or already in the zone); of the commands left only the first in the order stop, open, close, position is kept.
 - The result of an action is given by the flags `action_success` and `action_error`:
   - both are cleared when a command is accepted;
   - both FALSE means the result cannot be judged;
-  - both are FALSE while the valve is blocked (local mode or valve error): they are cleared together with the commands, and a stop that ends while blocked is not judged.
+  - both are FALSE while the valve is blocked (local mode or valve error): the Prologue clears them together with the commands, and a stop that ends while blocked is not judged.
 - Local mode cancels a move at once. A valve error ends a move through STOPPING and does not cancel a running stop.
 - A reversal switches the coils directly, without STOPPING.
 - POSITIONING keeps the direction it started with. If `VP_SP` is moved behind the valve, the move ends in STOPPING with a failure.

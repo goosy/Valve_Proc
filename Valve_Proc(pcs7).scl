@@ -227,6 +227,7 @@ VAR_TEMP
     at_close : BOOL;         // close limit, or VP at 0 without the limit switch
     open_known : BOOL;       // reaching the open limit can be detected
     close_known : BOOL;      // reaching the close limit can be detected
+    lost : BOOL;             // the position is unknown
     fault : BOOL;            // valve error
     blocked : BOOL;          // local mode or valve error
     in_zone : BOOL;          // VP within FT_zone of VP_SP
@@ -244,7 +245,7 @@ END_VAR
 BEGIN
 // State machine, implements valve_state.schematex
 
-// **** position feedback ****
+// **** position feedback and timers ****
 VP_ok := VP_raw < overflow_SP AND VP_raw > underflow_SP; // also rejects S7_AI_MIN and S7_AI_MAX (no measurement)
 IF VP_ok THEN
     position := (VP_raw - zero_raw)
@@ -254,8 +255,11 @@ IF VP_ok THEN
 ELSE
     position := INVALID_VALUE;
 END_IF;
+// the timers as read when the cycle starts (SFB TON: as of the previous call)
+signal_over := signal_TON.Q;
+overtime := action_TON.Q;
 
-// **** conditions ****
+// **** prologue, see Prologue in valve_state.schematex ****
 IF OP_wired THEN
     at_open := OP;
 ELSE
@@ -271,6 +275,7 @@ close_known := CP_wired OR VP_ok;
 fully_open := at_open AND NOT at_close;
 fully_closed := at_close AND NOT at_open;
 middle := open_known AND close_known AND NOT at_open AND NOT at_close;
+lost := NOT fully_open AND NOT fully_closed AND NOT middle;
 fault := error OR (CP AND OP);
 blocked := NOT remote OR fault;
 in_zone := VP_ok AND position >= VP_SP - FT_zone AND position <= VP_SP + FT_zone;
@@ -282,29 +287,24 @@ ELSE
     stalled := VP_ok AND position > last_VP - FT_zone;
 END_IF;
 moved := position >= last_VP + FT_zone OR position <= last_VP - FT_zone;
-// the timers as read when the cycle starts (SFB TON: as of the previous call)
-signal_over := signal_TON.Q;
-overtime := action_TON.Q;
-
-// **** events, see Events in valve_state.schematex ****
-// From here on a command is the event left after filtering, not the input.
-IF blocked THEN // every command is discarded, the result is cleared (rule 6)
-    action_success := FALSE;
-    action_error := FALSE;
-    stop_CMD := FALSE;
-    open_CMD := FALSE;
-    close_CMD := FALSE;
-    position_CMD := FALSE;
-END_IF;
-// a command that cannot act is discarded
-open_CMD := open_CMD AND NOT fully_open;
-close_CMD := close_CMD AND NOT fully_closed;
-position_CMD := position_CMD AND VP_ok AND NOT in_zone;
+// while blocked the result is cleared (rule 5)
+action_success := action_success AND NOT blocked;
+action_error := action_error AND NOT blocked;
+// From here on a command is the filtered command, not the input. While blocked
+// every command is discarded, and so is a command that cannot act.
+stop_CMD := stop_CMD AND NOT blocked;
+open_CMD := open_CMD AND NOT blocked AND NOT fully_open;
+close_CMD := close_CMD AND NOT blocked AND NOT fully_closed;
+position_CMD := position_CMD AND NOT blocked AND VP_ok AND NOT in_zone;
+// at most one command: stop_CMD, open_CMD, close_CMD, position_CMD. A discarded
+// command does not hide the ones after it.
+open_CMD := open_CMD AND NOT stop_CMD;
+close_CMD := close_CMD AND NOT stop_CMD AND NOT open_CMD;
+position_CMD := position_CMD AND NOT stop_CMD AND NOT open_CMD AND NOT close_CMD;
 
 // **** transitions ****
 // They only set curr_state and the result; state is written at the end.
-// The command event comes first in every state; of several commands only the
-// first is taken.
+// A command comes first in every state; the prologue leaves at most one.
 curr_state := state;
 settle := FALSE;
 cmd_taken := TRUE;
@@ -325,7 +325,7 @@ IF cmd_taken THEN
 ELSE
     CASE curr_state OF
         UNKNOWN:
-            settle := fully_open OR fully_closed OR middle;
+            settle := NOT lost;
         STOPED:
             settle := NOT middle;
         CLOSED:
@@ -460,7 +460,8 @@ state := curr_state;
 // the timers run in a moving state; on entry they are reset for this cycle
 signal_TON(IN := moving AND NOT entered, PT := signal_DR);
 action_TON(IN := moving AND NOT entered, PT := action_DR);
-// the commands are reset when the block ends
+
+// **** epilogue, see Epilogue in valve_state.schematex ****
 stop_CMD := FALSE;
 open_CMD := FALSE;
 close_CMD := FALSE;
